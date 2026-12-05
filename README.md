@@ -235,9 +235,15 @@ capture, so on Windows 10 the plate frosts the wallpaper instead.
 <details>
 <summary><b>A genie with no flash</b></summary>
 
-For a title-bar minimize, a raw-input watch (on a thread of its own, with no hook and no handles) sees the
-press on the minimize button and MacDock pre-draws the first frame from a fresh snapshot; on release the
-overlay is shown from that watch thread itself, so the animation is already up when the window disappears. The
+For a title-bar minimize, MacDock puts the window's picture on screen before the click can take the window
+away. While the pointer rests on the minimize button — a real `HTMINBUTTON`, a button position learned from an
+earlier click, or the standard caption cell — the picture is drawn and, after a short rest, shown; a click lasts
+many frames, so the compositor is always ahead of the window's disappearance. Buttons that apps draw themselves
+(Chromium, Tauri, Explorer's caption) are learned from the first minimize and remembered per app; when a window
+refuses to answer `WM_NCHITTEST` (an elevated app, where Windows' UIPI also hides raw mouse input) the physical
+button is polled instead. A cover is never made from a picture that has not painted yet, it is dropped at once
+when its window is dragged, hidden to the tray or closed — but not in the frames between a click and the
+minimize it causes — and a picture that went stale is refreshed on a worker, never by stalling the click. The
 mesh is drawn into a DirectComposition swap chain, and animation time comes from DWM's vblank clock rather than
 when the frame happened to run, so no frame lands early or late. Windows covered by others are read with
 `PrintWindow` (about 12-22 ms each, in parallel) so a minimize-all can animate them too. Snapshots of minimized

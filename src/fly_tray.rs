@@ -19,6 +19,28 @@ const NIN_SELECT: u32 = 0x400;
 const NIN_POPUPOPEN: u32 = 0x406;
 const NIN_POPUPCLOSE: u32 = 0x407;
 
+/// Windows' own tray icons (volume, network, battery) are registered by explorer.exe with no callback
+/// message (the tray draws and hit-tests them itself), so forwarding a click to them can never work while
+/// MacDock keeps the taskbar hidden. Classify them by their (localized) tooltip instead: the volume and
+/// battery icons both show a percentage, the battery adds a battery word.
+fn sys_icon(ic: &tray::Icon) -> Option<Cmd> {
+    if !ic.system {
+        return None;
+    }
+    let t = ic.tip.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&["电池", "battery", "剩余", "charging", "plugged", "已接通"]) {
+        return Some(Cmd::OpenBattery);
+    }
+    if has(&["internet", "网络", "wifi", "wi-fi", "未连接", "no network"]) {
+        return Some(Cmd::OpenWifi);
+    }
+    if t.contains('%') {
+        return Some(Cmd::OpenControlCenter); // volume / speakers / headphones
+    }
+    None
+}
+
 pub struct TrayFly {
     opened: Instant,
     hosted: bool,
@@ -154,14 +176,25 @@ impl Content for TrayFly {
         if id < ID_ICON {
             return Cmd::None;
         }
+        let mut cmd = Cmd::Close;
         self.with_icon(id, |ic| {
+            crate::genie::log(&format!(
+                "tray click: hwnd=0x{:x} uid={} tip='{}' name='{}' system={} callback=0x{:x} version={}",
+                ic.hwnd, ic.uid, ic.tip, ic.name, ic.system, ic.callback, ic.version
+            ));
+            if let Some(c) = sys_icon(ic) {
+                cmd = c;
+                return;
+            }
+            if ic.system {
+                return; // another Explorer icon: it has no callback message to forward to
+            }
             tray::send_mouse(ic, WM_LBUTTONUP);
             if ic.version >= 3 {
                 tray::send_mouse(ic, NIN_SELECT);
             }
         });
-        // a left click usually opens the app's window: get out of its way
-        Cmd::Close
+        cmd
     }
 
     fn right_click(&mut self, id: u32) -> Cmd {

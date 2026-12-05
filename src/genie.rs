@@ -4,7 +4,7 @@
 //! pushed each frame (UpdateLayeredWindow with a source point), so the cost follows what is on screen.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
     RIM_TYPEMOUSE,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::genie_gpu::{Gpu, Look};
@@ -35,6 +36,7 @@ const TIMER_CAPTURE: usize = 1;
 const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
 const TIMER_HOVER: usize = 4;
+const TIMER_CELL: usize = 5;
 const WM_CAPTURED: u32 = WM_APP + 5;
 /// a restore's persisted snapshots finished loading on a worker
 const WM_RESTORE_READY: u32 = WM_APP + 9;
@@ -44,7 +46,7 @@ pub enum GenieEv {
     Timer(usize),
     Captured,
     Down(i32, i32),
-    Up,
+    Up(bool),
     Hover(i32, i32),
     Display,
     RestoreReady(u64),
@@ -627,16 +629,119 @@ fn forget(h: isize) {
     }
 }
 
-/// Small diagnostic log of animations that could not play, kept under ~100 KB.
-fn log(s: &str) {
+/// The min-button cells learned from clicks that minimized before our press path could cover them: the app
+/// either minimized on the press itself or draws its own title bar (Chromium, Electron). Keyed by process id,
+/// offsets in DIPs from the window's top-right corner, so they survive size, position and DPI changes.
+fn cells_file() -> String {
+    format!("{}\\genie-cells.txt", crate::config::dir())
+}
+
+fn load_cells() -> HashMap<u32, (f64, f64)> {
+    std::fs::read_to_string(cells_file()).map(|t| parse_cells(&t)).unwrap_or_default()
+}
+
+/// "pid dx dy" per record, separated by line ends or (as one earlier build wrote) the two characters
+/// backslash-n; anything unparsable is skipped.
+fn parse_cells(t: &str) -> HashMap<u32, (f64, f64)> {
+    let sep = format!("{}n", char::from(92));
+    let flat = t.replace(&sep, " ");
+    let mut m = HashMap::new();
+    let v: Vec<&str> = flat.split_whitespace().collect();
+    for rec in v.chunks(3) {
+        if let [p, x, y] = rec {
+            if let (Ok(p), Ok(x), Ok(y)) = (p.parse::<u32>(), x.parse::<f64>(), y.parse::<f64>()) {
+                m.insert(p, (x, y));
+            }
+        }
+    }
+    m
+}
+
+fn save_cells(m: &HashMap<u32, (f64, f64)>) {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (p, (x, y)) in m {
+        let _ = writeln!(s, "{p} {x:.1} {y:.1}");
+    }
+    let _ = std::fs::create_dir_all(crate::config::dir());
+    let _ = std::fs::write(cells_file(), s);
+}
+
+/// A picture that is nearly one flat colour: a window that has not painted yet, a white flash, a black
+/// WebView. Such a frame must never be laid over the window — it is what made a reopened ZCode look blank.
+fn blank_picture(img: &Pixmap) -> bool {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 8 || h < 8 {
+        return true;
+    }
+    let d = img.data();
+    let at = |x: usize, y: usize| -> [i32; 3] {
+        let i = (y * w + x) * 4;
+        [d[i] as i32, d[i + 1] as i32, d[i + 2] as i32]
+    };
+    let base = at(w / 2, h / 2);
+    let (sx, sy) = ((w / 40).max(1), (h / 40).max(1));
+    let (mut same, mut n) = (0u32, 0u32);
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let c = at(x, y);
+            n += 1;
+            if (c[0] - base[0]).abs() + (c[1] - base[1]).abs() + (c[2] - base[2]).abs() < 24 {
+                same += 1;
+            }
+            x += sx;
+        }
+        y += sy;
+    }
+    same * 100 / n.max(1) > 96
+}
+
+fn dpi_scale(h: HWND) -> f64 {
+    let d = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) }.max(96);
+    d as f64 / 96.0
+}
+
+/// Is (x, y) in the cell a Windows caption puts its minimize button in? Third button from the right, about
+/// 46 DIP wide: dx 84..140, dy 6..46 from the window's top-right corner. Apps that draw their own title bar
+/// follow the same convention, so this covers a button the first time before its app taught us where it is.
+fn min_guess(h: HWND, x: i32, y: i32) -> bool {
+    let Some(r) = window_rect(h) else { return false };
+    let s = dpi_scale(h);
+    let dx = (r.right - x) as f64 / s;
+    let dy = (y - r.top) as f64 / s;
+    (84.0..140.0).contains(&dx) && (6.0..46.0).contains(&dy)
+}
+
+/// Is (x, y) on the min button learned for this window's app?
+fn cell_hit(cells: &HashMap<u32, (f64, f64)>, h: HWND, x: i32, y: i32) -> bool {
+    let Some(&(ax, ay)) = cells.get(&shell::window_pid(h)) else { return false };
+    let Some(r) = window_rect(h) else { return false };
+    let s = dpi_scale(h);
+    let dx = (r.right - x) as f64 / s;
+    let dy = (y - r.top) as f64 / s;
+    (dx - ax).abs() <= 26.0 && (dy - ay).abs() <= 20.0
+}
+
+/// Monotonic milliseconds since the process started: press/reveal/minimize intervals must not jump when the
+/// wall clock is adjusted (an NTP step showed up as "minimized 3 s after the press").
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Small diagnostic log of animations that could not play, kept under ~100 KB. Milliseconds matter here:
+/// whether the armed frame went up before the window minimized is the whole point of the button path.
+pub(crate) fn log(s: &str) {
     let path = format!("{}\\genie.log", crate::config::dir());
     if std::fs::metadata(&path).map(|m| m.len() > 100_000).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
     }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = writeln!(f, "{t} {s}");
+        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let _ = writeln!(f, "{}.{:03} {s}", d.as_secs(), d.subsec_millis());
     }
 }
 
@@ -662,27 +767,38 @@ fn describe(h: HWND) -> String {
     format!("pid {pid} ({:?})", h.0)
 }
 
+fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
 // ------------------------------------------------------------------ overlay window
 
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
-static SHOW_ON_UP: AtomicIsize = AtomicIsize::new(0); // the overlay window holding the armed frame
 static ARMED_FOR: AtomicIsize = AtomicIsize::new(0);
 static ARM_X: AtomicI32 = AtomicI32::new(0);
 static ARM_Y: AtomicI32 = AtomicI32::new(0);
-/// the armed frame went on screen on release, so the overlay is already there when the window goes
+/// the armed frame went on screen when the button went down, so the overlay is already there when the
+/// window goes
 static REVEALED: AtomicBool = AtomicBool::new(false);
+/// when that happened (epoch ms), cleared once an animation has taken it over: the diagnostic for this path
+static REVEAL_MS: AtomicU64 = AtomicU64::new(0);
 
 fn hwnd_of(v: isize) -> HWND {
     HWND(v as *mut _)
 }
 
-/// Is (x, y) over the window's minimize button? The question goes to the window itself (WM_NCHITTEST), which
-/// knows its caption layout however it draws it; a hung window answers nothing and is skipped.
-fn is_min_button(h: HWND, x: i32, y: i32) -> bool {
+/// What the window itself says is under (x, y) (WM_NCHITTEST); 0 when it did not answer in time (a hung or
+/// very busy window). Apps that draw their own caption buttons in the client area answer HTCLIENT there.
+fn hit_test(h: HWND, x: i32, y: i32) -> isize {
     unsafe {
         let lp = LPARAM((((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize);
         let mut hit = 0usize;
-        SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 != 0 && hit as isize == HTMINBUTTON
+        if SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 == 0 {
+            return 0;
+        }
+        hit as isize
     }
 }
 
@@ -730,6 +846,17 @@ static RAW_HWND: AtomicIsize = AtomicIsize::new(0);
 static RAW_TID: AtomicU32 = AtomicU32::new(0);
 static RAW_RUNNING: AtomicBool = AtomicBool::new(false);
 static RAW_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+/// when the left button last went down (monotonic ms): tells a minimize on the press from one on the release
+static DOWN_MS: AtomicU64 = AtomicU64::new(0);
+/// when the raw-input path last posted a press, so the button poller can leave that one alone
+static RAW_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+/// until when the cover must survive a pointer that has left the button: right after a release on the button,
+/// a slow app (Explorer takes ~150 ms) minimizes a few frames later, and a stray move over the desktop in
+/// between used to drop the cover
+static HOLD_MS: AtomicU64 = AtomicU64::new(0);
+static POLLER_ALIVE: AtomicBool = AtomicBool::new(false);
+static DOWN_X: AtomicI32 = AtomicI32::new(0);
+static DOWN_Y: AtomicI32 = AtomicI32::new(0);
 const WM_RAW_DOWN: u32 = WM_APP + 6;
 const WM_RAW_UP: u32 = WM_APP + 7;
 const WM_RAW_MOVE: u32 = WM_APP + 8;
@@ -778,22 +905,20 @@ unsafe extern "system" fn raw_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             let _ = GetCursorPos(&mut pt);
             if b & RI_MOUSE_LEFT_BUTTON_DOWN as u16 != 0 {
                 RAW_LEFT_DOWN.store(true, Ordering::Relaxed);
+                DOWN_MS.store(now_ms(), Ordering::Relaxed);
+                RAW_DOWN_MS.store(now_ms(), Ordering::Relaxed);
+                DOWN_X.store(pt.x, Ordering::Relaxed);
+                DOWN_Y.store(pt.y, Ordering::Relaxed);
                 let _ = PostMessageW(ov, WM_RAW_DOWN, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize));
             } else if b & RI_MOUSE_LEFT_BUTTON_UP as u16 != 0 {
                 RAW_LEFT_DOWN.store(false, Ordering::Relaxed);
                 let armed = ARMED_FOR.load(Ordering::Acquire);
                 if armed != 0 {
-                    // released where it was pressed: the window is about to minimize, so put the snapshot up now
-                    // instead of waiting for the (asynchronous) minimize event. Our overlay is click-through
-                    // (WS_EX_TRANSPARENT and HTTRANSPARENT), so an app that does not hold the mouse capture
-                    // still gets the release and minimizes.
+                    // the armed frame went on screen on the press (on the UI thread), so the release only has
+                    // to say how the click ended: still on the button, or dragged off it.
                     let near = (pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12 && (pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12;
                     log(&format!("release armed={armed:#x} near={near} point={},{}", pt.x, pt.y));
-                    if near {
-                        REVEALED.store(true, Ordering::Release);
-                        let _ = ShowWindowAsync(hwnd_of(SHOW_ON_UP.load(Ordering::Relaxed)), SW_SHOWNOACTIVATE);
-                    }
-                    let _ = PostMessageW(ov, WM_RAW_UP, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(ov, WM_RAW_UP, WPARAM(near as usize), LPARAM(0));
                 }
             }
         } else if !RAW_LEFT_DOWN.load(Ordering::Relaxed) {
@@ -803,12 +928,66 @@ unsafe extern "system" fn raw_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            if !h.0.is_null() && shell::window_pid(h) != std::process::id() && in_corner_zone(h, pt.x, pt.y) {
+            let armed = ARMED_FOR.load(Ordering::Relaxed) != 0;
+            if !h.0.is_null() && (armed || (shell::window_pid(h) != std::process::id() && in_corner_zone(h, pt.x, pt.y))) {
                 let _ = PostMessageW(ov, WM_RAW_MOVE, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize));
             }
         }
     }
     DefWindowProcW(h, msg, w, l)
+}
+
+/// The raw sink delivers nothing while a higher-integrity window (an administrator app such as Clash Verge)
+/// is being clicked: UIPI. GetAsyncKeyState is a plain snapshot of the physical button and is not blocked, so
+/// the button is polled too; near a caption corner the pointer is polled as well, so the cover can still be
+/// drawn while the pointer rests on the button. Presses the raw path already posted are left to it.
+fn start_button_watch() {
+    // one poller only, even if a pause and resume land inside one 8 ms sleep
+    if POLLER_ALIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("genie-buttons".into()).spawn(|| unsafe {
+        log("button poller started");
+        // give this thread a message queue: GetAsyncKeyState is documented against a thread that reads messages
+        let mut m = MSG::default();
+        let _ = PeekMessageW(&mut m, HWND::default(), 0, 0, PM_NOREMOVE);
+        let (mut was, mut last) = (false, POINT { x: -9999, y: -9999 });
+        while RAW_RUNNING.load(Ordering::SeqCst) {
+            let down = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0;
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let ov = hwnd_of(OVERLAY.load(Ordering::Relaxed));
+            let armed = ARMED_FOR.load(Ordering::Relaxed) != 0;
+            if down != was {
+                was = down;
+                if down {
+                    if now_ms().saturating_sub(RAW_DOWN_MS.load(Ordering::Relaxed)) > 30 {
+                        RAW_LEFT_DOWN.store(true, Ordering::Relaxed);
+                        DOWN_MS.store(now_ms(), Ordering::Relaxed);
+                        DOWN_X.store(pt.x, Ordering::Relaxed);
+                        DOWN_Y.store(pt.y, Ordering::Relaxed);
+                        log(&format!("polled press {},{}", pt.x, pt.y));
+                        let _ = PostMessageW(ov, WM_RAW_DOWN, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize));
+                    }
+                } else if armed {
+                    RAW_LEFT_DOWN.store(false, Ordering::Relaxed);
+                    let near = (pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12 && (pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12;
+                    let _ = PostMessageW(ov, WM_RAW_UP, WPARAM(near as usize), LPARAM(0));
+                }
+            } else if !down && (pt.x - last.x).abs() + (pt.y - last.y).abs() >= 3 {
+                last = pt;
+                let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                if !h.0.is_null() && (armed || (shell::window_pid(h) != std::process::id() && in_corner_zone(h, pt.x, pt.y))) {
+                    let _ = PostMessageW(ov, WM_RAW_MOVE, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        POLLER_ALIVE.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        POLLER_ALIVE.store(false, Ordering::SeqCst);
+    }
 }
 
 fn start_raw_input() {
@@ -828,6 +1007,7 @@ fn start_raw_input() {
         RAW_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
         if RAW_RUNNING.load(Ordering::SeqCst) {
             register_raw_input(true);
+            start_button_watch();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 DispatchMessageW(&msg);
@@ -859,7 +1039,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_CAPTURED => push(Ev::Genie(GenieEv::Captured)),
         WM_RESTORE_READY => push(Ev::Genie(GenieEv::RestoreReady(w.0 as u64))),
         WM_RAW_DOWN => push(Ev::Genie(GenieEv::Down(w.0 as u32 as i32, l.0 as i32))),
-        WM_RAW_UP => push(Ev::Genie(GenieEv::Up)),
+        WM_RAW_UP => push(Ev::Genie(GenieEv::Up(w.0 != 0))),
         WM_RAW_MOVE => push(Ev::Genie(GenieEv::Hover(w.0 as u32 as i32, l.0 as i32))),
         WM_DISPLAYCHANGE => push(Ev::Genie(GenieEv::Display)),
         WM_DPICHANGED => return LRESULT(0), // we place ourselves in pixels
@@ -949,6 +1129,8 @@ pub struct Genie {
     /// when the pointer was last checked for resting on a minimize button, and where it rested meanwhile
     hover_at: Option<Instant>,
     hover_wait: Option<(i32, i32)>,
+    /// a learned min-button cell is waiting out its rest (and a fresh picture) before the cover goes up
+    cell_wait: Option<Instant>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
     gpu: Option<Gpu>,
     gpu_area: Option<R>, // GPU path: where the overlay sits on screen
@@ -964,6 +1146,8 @@ pub struct Genie {
     stack_seq: u64,
     /// the windows of the last dock minimize, already placed in `stack` (their own minimize events follow)
     stack_batch: Vec<isize>,
+    /// min-button cells learned from earlier minimizes, by process id (see cells_file)
+    cells: HashMap<u32, (f64, f64)>,
 }
 
 impl Genie {
@@ -971,9 +1155,9 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
-            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, restore_job: None, restore_seq: 0, armed: None, hover_at: None, hover_wait: None, surface: None,
+            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, restore_job: None, restore_seq: 0, armed: None, hover_at: None, hover_wait: None, cell_wait: None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, original_min_animate: None, paused: false, stores: 0,
-            secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(),
+            secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(), cells: load_cells(),
         }
     }
 
@@ -983,6 +1167,9 @@ impl Genie {
         set_min_animate(false);
         self.clean_persisted();
         start_raw_input();
+        // picture what is already in front: otherwise the first six seconds after launch have no snapshot, and
+        // a minimize in them has nothing to animate (and the first hover would grab the screen on the UI thread)
+        self.capture(unsafe { GetForegroundWindow() }, false);
         unsafe {
             SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
         }
@@ -1000,6 +1187,12 @@ impl Genie {
 
     pub fn busy(&self) -> bool {
         self.anim.is_some()
+    }
+
+    /// A frame is drawn into the hidden overlay and may be on screen: the frame loop must keep running so the
+    /// cover is taken down as soon as its window moves, closes or is minimized.
+    pub fn covering(&self) -> bool {
+        self.armed.is_some()
     }
 
     /// Game mode: no mouse hook in the input path, no screen captures, drop what can be captured again.
@@ -1068,17 +1261,33 @@ impl Genie {
 
     fn captured(&mut self) {
         let Some((h, rect, slot)) = self.capture.take() else { return };
-        let img = slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(img) = img {
-            self.store(h, img, rect);
+        let Some(img) = slot.lock().ok().and_then(|mut g| g.take()) else { return };
+        let img = Arc::new(img);
+        if self.armed.as_ref().is_some_and(|a| a.0 == h && a.2 == rect) {
+            // the armed frame got a fresher picture: swap it in where it stands (it may already be on screen)
+            self.armed = Some((h, img.clone(), rect, Instant::now()));
+            if !self.paused {
+                self.snaps.insert(h, Snap { img: img.clone(), rect, at: Instant::now() });
+                self.stores += 1;
+                self.prune();
+            }
+            if self.anim.is_none() {
+                self.draw(&img, rect, rect, 0.0);
+            }
+            return;
         }
+        self.store_img(h, img, rect);
     }
 
     fn store(&mut self, h: isize, img: Pixmap, rect: R) {
+        self.store_img(h, Arc::new(img), rect);
+    }
+
+    fn store_img(&mut self, h: isize, img: Arc<Pixmap>, rect: R) {
         if self.paused {
             return;
         }
-        self.snaps.insert(h, Snap { img: Arc::new(img), rect, at: Instant::now() });
+        self.snaps.insert(h, Snap { img, rect, at: Instant::now() });
         self.stores += 1;
         self.prune();
     }
@@ -1292,65 +1501,149 @@ fn load_persisted(h: HWND) -> Option<Snap> {
         self.surface = None;
     }
 
-    /// While a window's minimize button is held, draw its snapshot into the hidden overlay; the release (on the
-    /// raw-input thread) only has to show it, since the frame is already there.
+    /// The left button went down. If it went down on a window's minimize button, this puts the snapshot that
+    /// hovering already drew on screen at once: the click still lasts many frames, so the overlay is composed
+    /// long before the release can minimize the window. Revealing it on the release instead raced the app's
+    /// minimize and showed the desktop for a frame now and then.
     fn maybe_arm(&mut self, x: i32, y: i32) {
         if self.anim.is_some() || self.paused {
             return;
         }
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DISARM); // this press supersedes an earlier one
             let pt = POINT { x, y };
             let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            if h.0.is_null() || shell::window_pid(h) == std::process::id() {
+            if h.0.is_null() {
+                log(&format!("press {x},{y}: no window under the pointer"));
                 self.disarm();
                 return;
             }
-            if !is_min_button(h, x, y) {
+            if shell::window_pid(h) == std::process::id() {
                 self.disarm();
                 return;
             }
-            // the release is compared with the point the button was pressed at
-            if self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize) {
+            // the raw sink and the key poller can both report the same press; if the first one already put the
+            // frame on screen this is it again, and there is nothing left to test
+            if REVEALED.load(Ordering::Acquire) && self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize) {
+                // the frame is already up; still remember where the press was, or a release a few pixels from
+                // the hover point looks like a drag off the button and drops the cover
                 ARM_X.store(x, Ordering::Relaxed);
                 ARM_Y.store(y, Ordering::Relaxed);
+                return;
             }
-            self.arm(h, x, y, "press");
+            let ht = hit_test(h, x, y);
+            if class_of(h) == "Tauri Window" {
+                let r = window_rect(h);
+                log(&format!(
+                    "tauri press ht={ht} {}x{} dx={} dy={} zone={}",
+                    r.map_or(0, |r| r.right - r.left),
+                    r.map_or(0, |r| r.bottom - r.top),
+                    r.map_or(0, |r| r.right - x),
+                    r.map_or(0, |r| y - r.top),
+                    in_corner_zone(h, x, y),
+                ));
+            }
+            // ht == 0: the window refused to answer (an elevated app under UIPI, or a hung one); in the caption
+            // corner that is as good as a button there, and the frame guard drops a wrong cover at once
+            let learned = ht != HTMINBUTTON && (cell_hit(&self.cells, h, x, y) || min_guess(h, x, y) || (ht == 0 && in_corner_zone(h, x, y)));
+            if ht != HTMINBUTTON && !learned {
+                // a press in the caption corner that is not a native minimize button: leave a trace, so apps
+                // that draw their own title bar (Chromium, Electron) can be recognised from genie.log
+                if in_corner_zone(h, x, y) {
+                    let style = GetWindowLongW(h, GWL_STYLE) as u32;
+                    let r = window_rect(h);
+                    log(&format!(
+                        "press corner ht={ht} caption={} pid={} {}x{} dx={} dy={}",
+                        style & WS_CAPTION.0 != 0,
+                        shell::window_pid(h),
+                        r.map_or(0, |r| r.right - r.left),
+                        r.map_or(0, |r| r.bottom - r.top),
+                        r.map_or(0, |r| r.right - x),
+                        r.map_or(0, |r| y - r.top),
+                    ));
+                }
+                self.disarm();
+                return;
+            }
+            self.arm(h, x, y, if learned { "cell-press" } else { "press" }, true, true);
         }
     }
 
     /// Arm `h` for the minimize button at (x, y): draw the window's picture into the hidden overlay, already
-    /// covering the strip at the bottom of its monitor where the dock's icon sits. The release then only has to
-    /// show the overlay, and the animation never has to move or resize a visible overlay (which showed the old
-    /// picture shifted, with the desktop behind it, for a frame).
-    fn arm(&mut self, h: HWND, x: i32, y: i32, why: &str) {
+    /// covering the strip at the bottom of its monitor where the dock's icon sits, and — when the button just
+    /// went down — show it at once. The click lasts many frames, so the overlay is composed long before the
+    /// release can minimize the window; the animation never moves or resizes a visible overlay either (that
+    /// showed the old picture shifted, with the desktop behind it, for a frame).
+    fn arm(&mut self, h: HWND, x: i32, y: i32, why: &str, reveal: bool, eager: bool) {
         let key = h.0 as isize;
         let t0 = Instant::now();
+        // the release is compared with the point the button went down at, however this arm ends
+        ARM_X.store(x, Ordering::Relaxed);
+        ARM_Y.store(y, Ordering::Relaxed);
         let Some(rect) = window_rect(h).map(|r| R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }) else { return };
-        if let Some((k, _, r, at)) = &self.armed {
-            if *k == key && *r == rect && at.elapsed() < Duration::from_millis(1500) {
-                return; // already ready, and recent enough
+        if self.armed.as_ref().is_some_and(|a| a.0 == key && a.2 == rect) {
+            if reveal {
+                // already drawn (the pointer rested on the button): the press only has to show it, never
+                // re-grab — that would drop the cover for a few frames right when the window is about to go
+                self.reveal(why);
             }
+            return;
         }
         self.disarm();
-        // a recent snapshot of this window at this place is as good as a fresh one; grabbing the screen here
-        // costs ~50 ms on a maximized window, which a quick click does not have
-        let fresh = self.snaps.get(&key).is_some_and(|s| s.at.elapsed() < Duration::from_millis(1500) && s.rect == rect);
+        // a picture this fresh is used as it is. Otherwise the window itself is read (PrintWindow, ~20 ms); a
+        // screen copy costs hundreds of ms on a maximized window, which a click does not have, so that one is
+        // left to a worker that redraws into the overlay when it lands (captured()).
+        let fresh = self.snaps.get(&key).is_some_and(|s| s.rect == rect && s.at.elapsed() < Duration::from_millis(1000));
         if !fresh {
-            self.capture(h, true);
+            let have = self.snaps.get(&key).is_some_and(|s| s.rect == rect);
+            let r = RECT { left: rect.x as i32, top: rect.y as i32, right: rect.right() as i32, bottom: rect.bottom() as i32 };
+            match grab_window(h, r) {
+                Some(img) => self.store(key, img, rect),
+                None => {
+                    self.capture(h, false);
+                    if !have {
+                        return; // nothing drawn yet: the minimize uses whatever the worker brings
+                    }
+                }
+            }
         }
         let Some(s) = self.snaps.get(&key) else { return };
         let (img, srect) = (s.img.clone(), s.rect);
         let age = s.at.elapsed().as_secs_f64() * 1e3;
+        if blank_picture(&img) {
+            // the window has not painted (a just-started app, a white flash): covering it would make it look
+            // blank for as long as the cover stays, so leave it alone and look again shortly
+            log(&format!("arm ({why}): picture not painted yet"));
+            self.capture(h, false);
+            return;
+        }
         self.ensure_surface(srect.union(&dock_band(srect)));
         self.draw(&img, srect, srect, 0.0);
         self.armed = Some((key, img, srect, Instant::now()));
-        // the order matters: the input thread reads ARMED_FOR first, and it must see the rest of these first
-        ARM_X.store(x, Ordering::Relaxed);
-        ARM_Y.store(y, Ordering::Relaxed);
-        SHOW_ON_UP.store(self.overlay().0 as isize, Ordering::Relaxed);
         REVEALED.store(false, Ordering::Relaxed);
+        // the order matters: the input thread reads ARMED_FOR, and must not see it before the frame is drawn
         ARMED_FOR.store(key, Ordering::Release);
-        log(&format!("arm ({why}) {:.0}x{:.0} in {:.0} ms, snapshot {age:.0} ms old{}", srect.w, srect.h, t0.elapsed().as_secs_f64() * 1e3, if fresh { "" } else { " (fresh grab)" }));
+        log(&format!("arm ({why}) {:.0}x{:.0} in {:.0} ms, snapshot {age:.0} ms old{}", srect.w, srect.h, t0.elapsed().as_secs_f64() * 1e3, if age < 1000.0 { "" } else { " (stale)" }));
+        // a cover this stale would visibly jump the window while merely hovering it; the press still reveals it
+        if reveal && (eager || age < 1200.0) {
+            self.reveal(why);
+        }
+    }
+
+    /// Put the armed frame on screen. This runs on the UI thread — the overlay's own thread — so the show takes
+    /// effect now instead of queueing behind a frame of DwmFlush; the press leaves the compositor the whole
+    /// click to pick the frame up before the window can minimize.
+    fn reveal(&mut self, why: &str) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_DISARM); // this cover supersedes any earlier click's countdown
+            // a window that is itself topmost (Task Manager, an always-on-top player) must not stay above the
+            // cover, and set_area only raises when the surface has to grow
+            let _ = SetWindowPos(self.overlay(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
+        }
+        REVEALED.store(true, Ordering::Release);
+        REVEAL_MS.store(now_ms(), Ordering::Release);
+        log(&format!("reveal ({why})"));
     }
 
     /// The pointer moved (throttled): while it rests on a minimize button, arm at once, so even the fastest
@@ -1372,27 +1665,59 @@ fn load_persisted(h: HWND) -> Option<Snap> {
         unsafe {
             let pt = POINT { x, y };
             let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            if h.0.is_null() || shell::window_pid(h) == std::process::id() || IsIconic(h).as_bool() {
+            if h.0.is_null() || IsIconic(h).as_bool() || shell::window_pid(h) == std::process::id() {
+                if self.armed.is_some() && now_ms() >= HOLD_MS.load(Ordering::Relaxed) {
+                    self.disarm(); // the pointer went somewhere else (our own dock, or nothing): drop the cover
+                }
                 return;
             }
-            if self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize) {
-                return; // ready for this window already
+            let key = h.0 as isize;
+            let inside = in_corner_zone(h, x, y);
+            let armed_key = self.armed.as_ref().map(|a| a.0);
+            // a release on the button just happened: keep the cover until the app gets around to minimizing
+            let holding = now_ms() < HOLD_MS.load(Ordering::Relaxed);
+            if armed_key == Some(key) {
+                // no hit test while the frame is ready: that would be a cross-process call on every move.
+                // Leaving the whole corner, or pressing anywhere else, takes the cover away.
+                if !inside && !holding {
+                    self.disarm();
+                }
+                return;
             }
-            if !in_corner_zone(h, x, y) {
+            if armed_key.is_some() {
+                if !holding {
+                    self.disarm(); // armed for another window: that cover is spent
+                }
+                return;
+            }
+            if !inside {
                 return;
             }
             self.hover_at = Some(Instant::now());
             self.hover_wait = None;
-            if !is_min_button(h, x, y) {
-                return;
+            // a min button learned from an earlier minimize: the app minimized before our press reached it (or
+            // draws its own title bar). The frame is drawn now; a short rest reveals it, so a pointer merely
+            // passing over on its way to the maximize or close button does not freeze the window.
+            let ht = hit_test(h, x, y);
+            // a learned cell or a real caption button is exact, so a short rest is enough (a click usually comes
+            // 100-300 ms after the pointer arrives); the standard-cell guess covers the whole third button and
+            // waits longer so a pointer passing over it does not freeze the window
+            let exact = cell_hit(&self.cells, h, x, y) || ht == HTMINBUTTON;
+            let guess = min_guess(h, x, y) || ht == 0;
+            if exact || guess {
+                self.arm(h, x, y, if exact { "cell" } else { "guess" }, false, false);
+                self.cell_wait = Some(Instant::now());
+                SetTimer(self.hwnd, TIMER_CELL, if exact { 70 } else { 120 }, None);
             }
-            self.arm(h, x, y, "hover");
         }
     }
 
     fn disarm(&mut self) {
         ARMED_FOR.store(0, Ordering::Relaxed);
         REVEALED.store(false, Ordering::Relaxed);
+        REVEAL_MS.store(0, Ordering::Relaxed);
+        self.cell_wait = None;
+        HOLD_MS.store(0, Ordering::Relaxed);
         if self.armed.take().is_some() && self.anim.is_none() {
             self.hide_overlay();
         }
@@ -1426,7 +1751,9 @@ fn load_persisted(h: HWND) -> Option<Snap> {
         // first frame to be composed, so the motion starts at once. A dock minimize that merely shares the
         // snapshot with an armed frame was never revealed, so it still waits for its first frame.
         let front = items.last().unwrap();
+        HOLD_MS.store(0, Ordering::Relaxed); // the minimize came: the countdown is over
         let revealed = REVEALED.swap(false, Ordering::Acquire);
+        let reveal_ms = REVEAL_MS.swap(0, Ordering::Acquire);
         let prepared = n == 1 && revealed && self.armed.as_ref().is_some_and(|a| Arc::ptr_eq(&a.1, &front.img));
         self.armed = None;
         ARMED_FOR.store(0, Ordering::Relaxed);
@@ -1436,10 +1763,12 @@ fn load_persisted(h: HWND) -> Option<Snap> {
         let set: Vec<(&Arc<Pixmap>, R, f64)> = items.iter().map(|it| (&it.img, it.win, p0)).collect();
         self.draw_set(&set, icon, 1.0);
         unsafe {
+            let _ = SetWindowPos(self.overlay(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
         }
         if prepared || immediate {
-            log(&format!("{} {}x{:.0} starts at once (prepared={prepared} revealed={revealed})", if restore { "restore" } else { "minimize" }, area.w, area.h));
+            let ahead = if reveal_ms == 0 { "never".to_string() } else { format!("{} ms", now_ms().saturating_sub(reveal_ms)) };
+            log(&format!("{} {}x{:.0} starts at once (prepared={prepared} revealed={revealed}, armed frame {ahead} before)", if restore { "restore" } else { "minimize" }, area.w, area.h));
         }
         self.anim = Some(Anim {
             items, icon, restore, duration: if restore { self.secs.1 } else { self.secs.0 }, frame: if prepared || immediate { 2 } else { 0 },
@@ -1451,6 +1780,30 @@ fn load_persisted(h: HWND) -> Option<Snap> {
     /// Called once per display frame while busy. Frame 1: our first frame is on screen; frame 3: it has been
     /// composed, so the real window may now vanish under it and the motion starts.
     pub fn frame(&mut self) {
+        // a cover put up for a button that was only a guess (or a click that turned out to be a caption drag,
+        // a maximize or a close) must go the moment the window moves, resizes or disappears
+        // ...but only while the button is still down: a window that starts minimizing also changes its rect,
+        // and dropping the cover then would expose exactly the frame this is all about hiding
+        let stale = match &self.armed {
+            Some((k, _, r, _)) => match window_rect(hwnd_of(*k)) {
+                None => true, // gone (closed)
+                Some(b) => {
+                    // IsWindowVisible stays true for a window that is minimizing (WS_VISIBLE stays set), so the
+                    // cover survives the frames between its MINIMIZESTART and our animation; a window hidden to
+                    // the tray reports false and drops the cover at once
+                    if !unsafe { IsWindowVisible(hwnd_of(*k)).as_bool() } {
+                        true
+                    } else {
+                        let moved = R { x: b.left as f64, y: b.top as f64, w: (b.right - b.left) as f64, h: (b.bottom - b.top) as f64 } != *r;
+                        moved && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0 }
+                    }
+                }
+            },
+            None => false,
+        };
+        if stale && now_ms() >= HOLD_MS.load(Ordering::Relaxed) {
+            self.disarm();
+        }
         let Some(mut a) = self.anim.take() else { return };
         if let Some(f) = a.finished {
             if !a.restore {
@@ -1542,6 +1895,23 @@ fn load_persisted(h: HWND) -> Option<Snap> {
 
     /// A window started minimizing (title bar, keyboard, anything): fly its snapshot into the dock.
     pub fn on_minimize_start(&mut self, h: HWND, icon: R) {
+        // how long after the press this started: ~0 ms means the app minimized on the press itself, which no
+        // cover shown on the press can beat; a click's length means it waited for the release
+        let since = now_ms().saturating_sub(DOWN_MS.load(Ordering::Acquire));
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let under = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            log(&format!(
+                "minimize start: {since} ms after the last left press, pid={} class={}, pointer {},{} over pid={} class={}",
+                shell::window_pid(h),
+                class_of(h),
+                pt.x,
+                pt.y,
+                shell::window_pid(under),
+                class_of(under),
+            ));
+        }
         ARMED_FOR.store(0, Ordering::Relaxed); // the press/release arm (if any) is spent either way
         let key = h.0 as isize;
         let in_batch = match self.stack_batch.iter().position(|&k| k == key) {
@@ -1554,13 +1924,71 @@ fn load_persisted(h: HWND) -> Option<Snap> {
         if self.anim.as_ref().is_some_and(|a| a.items.iter().any(|it| it.h == key)) {
             return; // the dock minimized it as part of a set that is already flying (and saved)
         }
-        let Some(s) = self.snaps.get_mut(&key) else {
-            log(&format!("minimize without snapshot: {}", describe(h)));
+        // the picture must be the window as it is now: one taken before a resize would animate at the old size
+        // and jump (a resized Clash Verge window did, on every minimize)
+        if let Some(now) = window_rect(h).map(|r| R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }) {
+            let matches = self.snaps.get(&key).is_some_and(|s| s.rect == now);
+            if !matches {
+                let rc = RECT { left: now.x as i32, top: now.y as i32, right: now.right() as i32, bottom: now.bottom() as i32 };
+                if let Some(img) = grab_window(h, rc) {
+                    self.snaps.insert(key, Snap { img: Arc::new(img), rect: now, at: Instant::now() });
+                } else if self.snaps.contains_key(&key) {
+                    log(&format!("minimize: picture is the wrong size and cannot be retaken: {}", describe(h)));
+                    self.disarm();
+                    return;
+                }
+            }
+        }
+        // a minimize our press path did not cover (the app acts on the press itself, or draws its own title
+        // bar) teaches us where its min button is; from then on the cover goes up while the pointer rests there
+        if !in_batch && !REVEALED.load(Ordering::Acquire) {
+            let since = now_ms().saturating_sub(DOWN_MS.load(Ordering::Acquire));
+            if DOWN_MS.load(Ordering::Relaxed) != 0 && since <= 400 {
+                let r = self.snaps.get(&key).map(|s| s.rect).or_else(|| {
+                    window_rect(h).map(|r| R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 })
+                });
+                if let Some(r) = r {
+                    let s = dpi_scale(h);
+                    let dx = (r.right() - DOWN_X.load(Ordering::Relaxed) as f64) / s;
+                    let dy = (DOWN_Y.load(Ordering::Relaxed) as f64 - r.y) / s;
+                    if (6.0..400.0).contains(&dx) && (-4.0..120.0).contains(&dy) {
+                        let pid = shell::window_pid(h);
+                        self.cells.insert(pid, (dx, dy));
+                        save_cells(&self.cells);
+                        log(&format!("learned min button: pid={pid} dx={dx:.0} dy={dy:.0} ({since} ms after the press)"));
+                    }
+                }
+            }
+        }
+        let snap = self.snaps.get_mut(&key).map(|s| {
+            s.at = Instant::now();
+            (s.img.clone(), s.rect)
+        });
+        let (img, rect) = match snap {
+            Some(v) => v,
+            // the frame drawn under the held button is a picture of this window: better a genie from it than
+            // the window vanishing without one
+            None => match self.armed.take() {
+                Some(a) if a.0 == key => {
+                    let (_, img, rect, _) = a;
+                    self.snaps.insert(key, Snap { img: img.clone(), rect, at: Instant::now() });
+                    (img, rect)
+                }
+                other => {
+                    if other.is_some() && self.anim.is_none() {
+                        self.hide_overlay(); // armed for another window: that cover is spent too
+                    }
+                    log(&format!("minimize without snapshot: {}", describe(h)));
+                    self.disarm();
+                    return;
+                }
+            },
+        };
+        if blank_picture(&img) {
+            log(&format!("minimize: picture not painted, no genie: {}", describe(h)));
             self.disarm();
             return;
-        };
-        s.at = Instant::now();
-        let (img, rect) = (s.img.clone(), s.rect);
+        }
         if let Some(s) = self.snaps.get(&key) {
             self.persist(h, s);
         }
@@ -1729,6 +2157,10 @@ fn load_persisted(h: HWND) -> Option<Snap> {
             job.then.run();
             return;
         }
+        // keep the pictures: a window minimized again right after coming back has no fresh capture to take
+        for it in &items {
+            self.snaps.insert(it.h, Snap { img: it.img.clone(), rect: it.win, at: Instant::now() });
+        }
         if !self.play_set(items, job.icon, true, Then::Nothing, job.then.clone(), false) {
             log(&format!("restore skipped, overlay busy: {}", describe(hwnd_of(job.front))));
             job.then.run();
@@ -1792,14 +2224,59 @@ fn load_persisted(h: HWND) -> Option<Snap> {
                     self.hover(x, y);
                 }
             }
+            GenieEv::Timer(TIMER_CELL) => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_CELL);
+                }
+                // the pointer rested on a learned button: put the frame up before any press can arrive
+                if let Some(since) = self.cell_wait {
+                    if self.anim.is_some() || self.paused || since.elapsed() > Duration::from_millis(3000) {
+                        self.cell_wait = None;
+                    } else {
+                        unsafe {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                            let ht = hit_test(h, pt.x, pt.y);
+                            let ready = !h.0.is_null()
+                                && self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize)
+                                && (cell_hit(&self.cells, h, pt.x, pt.y) || min_guess(h, pt.x, pt.y) || ht == HTMINBUTTON || ht == 0);
+                            if !ready {
+                                self.cell_wait = None;
+                            } else if self.snaps.get(&(h.0 as isize)).is_some_and(|s| s.at.elapsed() < Duration::from_millis(1200))
+                                && self.armed.as_ref().is_some_and(|a| !blank_picture(&a.1))
+                            {
+                                self.cell_wait = None;
+                                self.reveal("cell");
+                            } else {
+                                // the fresher picture is still on a worker: look again in a moment
+                                self.capture(h, false);
+                                SetTimer(self.hwnd, TIMER_CELL, 100, None);
+                            }
+                        }
+                    }
+                }
+            }
             GenieEv::Timer(_) => {}
             GenieEv::Captured => self.captured(),
             GenieEv::RestoreReady(id) => self.restore_ready(id),
             GenieEv::Down(x, y) => self.maybe_arm(x, y),
             GenieEv::Hover(x, y) => self.hover(x, y),
-            GenieEv::Up => unsafe {
-                SetTimer(self.hwnd, TIMER_DISARM, 220, None);
+            // released on the button: if no minimize follows (the app ignored it, or the pointer only rested
+            // there), take the cover away again. Long enough for a busy app's MINIMIZESTART to arrive first.
+            GenieEv::Up(true) => unsafe {
+                HOLD_MS.store(now_ms() + 450, Ordering::Relaxed);
+                SetTimer(self.hwnd, TIMER_DISARM, 450, None);
             },
+            GenieEv::Up(false) => {
+                HOLD_MS.store(0, Ordering::Relaxed);
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DISARM);
+                }
+                if self.anim.is_none() {
+                    self.disarm();
+                }
+            }
             GenieEv::Display => {
                 self.surface = None;
                 self.gpu = None; // the adapter may have changed with the displays
@@ -1813,6 +2290,21 @@ fn load_persisted(h: HWND) -> Option<Snap> {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    /// the cells file is plain text, but one earlier build wrote a literal backslash-n between records
+    #[test]
+    fn cells_parse() {
+        let good = "7940 91.0 26.0
+10292 121.0 12.0
+";
+        let m = parse_cells(good);
+        assert_eq!(m.get(&7940), Some(&(91.0, 26.0)));
+        assert_eq!(m.get(&10292), Some(&(121.0, 12.0)));
+        let literal = "7940 91.0 26.0\n10292 121.0 12.0\n";
+        assert_eq!(parse_cells(literal), m);
+        assert!(parse_cells("garbage 1 x
+").is_empty());
+    }
 
     /// How long the arm path takes for a maximized window: grab, allocate, upload. Plus whether growing the
     /// visible overlay to the animation's area blanks or shifts what is on screen.

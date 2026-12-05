@@ -146,7 +146,7 @@ impl App {
     fn awake(&self) -> bool {
         self.dock.awake
             || self.secondary.iter().any(|d| d.awake)
-            || self.genie.as_ref().is_some_and(|g| g.busy())
+            || self.genie.as_ref().is_some_and(|g| g.busy() || g.covering())
             || self.fly.as_ref().is_some_and(|f| f.animating())
             || self.win.as_ref().is_some_and(|f| f.animating())
     }
@@ -583,6 +583,16 @@ if !on && self.dock.config().hide_taskbar {
                         flyout::Cmd::OpenWifi => {
                             if let Some((_, r)) = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::Wifi)) {
                                 self.toggle_flyout(menubar::Extra::Wifi, r);
+                            }
+                        }
+                        flyout::Cmd::OpenControlCenter => {
+                            if let Some((_, r)) = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::ControlCenter)) {
+                                self.toggle_flyout(menubar::Extra::ControlCenter, r);
+                            }
+                        }
+                        flyout::Cmd::OpenBattery => {
+                            if let Some((_, r)) = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::Battery)) {
+                                self.toggle_flyout(menubar::Extra::Battery, r);
                             }
                         }
                         _ => {}

@@ -27,6 +27,9 @@ pub struct Icon {
     pub tip: String,
     /// the owning app's friendly name, for icons without a tooltip
     pub name: String,
+    /// owned by explorer.exe: a Windows system icon (volume, network, battery), whose own flyout is anchored
+    /// to the real taskbar and does not work while MacDock keeps that taskbar hidden
+    pub system: bool,
     pub hidden: bool,
     pub image: Option<Pixmap>,
     /// screen rect of its cell, for apps that anchor popups to the icon
@@ -202,10 +205,13 @@ pub fn icon_pixmap(hicon: u32, px: u32) -> Option<Pixmap> {
     Pixmap::from_vec(out, IntSize::from_wh(px, px)?)
 }
 
-fn app_name(hwnd: u32) -> String {
+fn owner(hwnd: u32) -> (String, bool) {
     let pid = crate::shell::window_pid(HWND(hwnd as usize as *mut _));
     let exe = crate::shell::Shell::default().process_info(pid).0;
-    exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default()
+    let system = exe.as_deref().is_some_and(|e| {
+        e.rsplit(['\\', '/']).next().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+    });
+    (exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default(), system)
 }
 
 /// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
@@ -227,8 +233,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             let i = match pos {
                 Some(p) => p,
                 None if msg == 0 || msg == 1 => {
+                    let (name, system) = owner(hwnd);
                     host.icons.push(Icon {
-                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name: app_name(hwnd), hidden: false, image: None, place: RECT::default(),
+                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name, system, hidden: false, image: None, place: RECT::default(),
                     });
                     host.icons.len() - 1
                 }

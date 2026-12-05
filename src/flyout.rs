@@ -134,6 +134,10 @@ pub enum Cmd {
     Launch(String),
     /// Control Center's Wi-Fi row: swap to the Wi-Fi flyout
     OpenWifi,
+    /// the tray's volume icon: open the Control Center, whose Sound slider adjusts the system volume
+    OpenControlCenter,
+    /// the tray's battery icon: open MacDock's battery flyout
+    OpenBattery,
     /// close and keep this app in the dock
     Pin(String),
     /// window panels only (traffic lights): minimize, and fill the screen / back
