@@ -6,7 +6,19 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-05
+
 ### Fixed
+- The tray in the top-right corner could stutter, show duplicate icons, or bind an icon to the wrong program.
+  MacDock no longer hosts a second notification area: when Windows has no per-icon `NotifyIconSettings` store
+  (Windows 10), the `^` button opens Explorer's own hidden-icons flyout with Win+B and Space, exactly as Muelle
+  does, so Windows draws and clicks every icon. On systems with the per-icon store (Windows 11), the UIA reader
+  binds each icon to its live button by UIA RuntimeId, tolerates temporary `Shell_NotifyIconGetRect` failures, and
+  falls back to the app's own executable icon when Explorer's cached snapshot is missing, blank, or shared by
+  several programs.
+- Clicking a tray icon could close the panel without bringing the app forward: the panel now stays up while
+  Explorer invokes the real button, and a short activation fallback brings the app's window forward (or starts the
+  executable when it has no window).
 - The dock disappeared whenever a borderless window merely filled the screen (a maximized Electron/Tauri app,
   for example): with the taskbar hidden, the old test could not tell that apart from a fullscreen app. The dock,
   menu bar and widgets now ask the shell (`SHQueryUserNotificationState`) whether something is really full
@@ -14,6 +26,11 @@ Each release on GitHub uses its section from this file as its notes.
 - With every window minimized or in the tray, the auto-hiding dock stayed down until the pointer touched the
   bottom edge. When the desktop is in front the dock now slides out and stays, and auto-hide resumes as soon as
   a window comes back.
+
+### Changed
+- On Windows 10 the taskbar is ghosted (transparent and click-through, but still laid out) instead of
+  `ShowWindow(SW_HIDE)`, so Win+B can focus its notification-area button. The old notification-area host
+  remains available only through `MACDOCK_TRAY_HOST=1` for debugging.
 
 ## [0.6.3] - 2026-12-05
 
@@ -343,7 +360,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/GodrezJr2/MacDock/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/zddgit/MacDock/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/zddgit/MacDock/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/GodrezJr2/MacDock/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/GodrezJr2/MacDock/compare/v0.6.0...v0.6.1
