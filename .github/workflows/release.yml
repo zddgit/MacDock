@@ -75,6 +75,11 @@ jobs:
           $hash = (Get-FileHash target\release\macdock.exe -Algorithm SHA256).Hash.ToLower()
           # LF line ending, so `sha256sum -c` reads it.
           [IO.File]::WriteAllText("$PWD\target\release\macdock.exe.sha256", "$hash  macdock.exe`n")
+          # Future releases also ship a versioned copy; macdock.exe stays the updater's fixed name.
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          Copy-Item target\release\macdock.exe "target\release\macdock-$ver.exe"
+          $vhash = (Get-FileHash "target\release\macdock-$ver.exe" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\target\release\macdock-$ver.exe.sha256", "$vhash  macdock-$ver.exe`n")
 
       - name: Publish release
         shell: pwsh
@@ -82,8 +87,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
           ./tools/release-notes.ps1 $tag | Set-Content -Encoding utf8 notes.md
           gh release create $tag `
+            "target\release\macdock-$ver.exe" "target\release\macdock-$ver.exe.sha256" `
             target\release\macdock.exe target\release\macdock.exe.sha256 `
-            --title "MacDock $($tag.TrimStart('v'))" `
+            --title "MacDock $ver" `
             --notes-file notes.md
