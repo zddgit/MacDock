@@ -513,6 +513,96 @@ pub fn restore(h: HWND) {
     }
 }
 
+/// Bring a process's main window up: the largest visible, titled top-level window it owns (a minimized one is
+/// restored). False when it has no window at all — a tray-only app — so the caller can start its exe instead.
+pub fn activate_pid(pid: u32) -> bool {
+    struct Ctx {
+        pid: u32,
+        best: Option<HWND>,
+        area: i64,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
+        let c = &mut *(l.0 as *mut Ctx);
+        if window_pid(h) != c.pid || !IsWindowVisible(h).as_bool() {
+            return true.into();
+        }
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 || GetWindowTextLengthW(h) == 0 {
+            return true.into();
+        }
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return true.into();
+        }
+        let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+        if area > c.area {
+            c.area = area;
+            c.best = Some(h);
+        }
+        true.into()
+    }
+    let mut c = Ctx { pid, best: None, area: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut c as *mut _ as isize));
+        let Some(h) = c.best else { return false };
+        activate(h);
+    }
+    true
+}
+
+/// Normalize an executable path for comparison (case-insensitive, extended prefixes stripped).
+fn same_exe(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let s = s.replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.clone());
+        s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\??\")).unwrap_or(&s).to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+/// Bring an app's own window up by executable path. Used after a tray UIA Invoke when the app opened behind the
+/// flyout: the shell's Invoke does not always grant it the foreground. False when the app has no window.
+pub fn activate_exe(exe: &std::path::Path) -> bool {
+    struct Ctx {
+        target: String,
+        best: Option<HWND>,
+        area: i64,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
+        let c = &mut *(l.0 as *mut Ctx);
+        if !IsWindowVisible(h).as_bool() {
+            return true.into();
+        }
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 || GetWindowTextLengthW(h) == 0 {
+            return true.into();
+        }
+        let pid = window_pid(h);
+        if pid == 0 {
+            return true.into();
+        }
+        let Some(path) = crate::tray_host::exe_of(pid) else { return true.into() };
+        if !same_exe(&path, &c.target) {
+            return true.into();
+        }
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return true.into();
+        }
+        let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+        if area > c.area {
+            c.area = area;
+            c.best = Some(h);
+        }
+        true.into()
+    }
+    let mut c = Ctx { target: exe.to_string_lossy().into_owned(), best: None, area: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut c as *mut _ as isize));
+        let Some(h) = c.best else { return false };
+        activate(h);
+    }
+    true
+}
+
 pub fn activate(h: HWND) {
     restore(h);
     unsafe {

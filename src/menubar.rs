@@ -732,6 +732,11 @@ impl MenuBar {
         self.px(H)
     }
 
+    /// For a keyboard tap that must come from an ordinary foreground process (Win+B for the tray overflow).
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     fn slot_at(&self, x_px: i32) -> Option<usize> {
         let x = x_px as f64 / self.dpi;
         self.slots.iter().position(|s| x >= s.x - GAP && x < s.x + s.w + GAP)

@@ -36,7 +36,6 @@ const TIMER_CAPTURE: usize = 1;
 const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
 const TIMER_HOVER: usize = 4;
-const TIMER_CELL: usize = 5;
 const WM_CAPTURED: u32 = WM_APP + 5;
 /// a restore's persisted snapshots finished loading on a worker
 const WM_RESTORE_READY: u32 = WM_APP + 9;
@@ -1129,8 +1128,6 @@ pub struct Genie {
     /// when the pointer was last checked for resting on a minimize button, and where it rested meanwhile
     hover_at: Option<Instant>,
     hover_wait: Option<(i32, i32)>,
-    /// a learned min-button cell is waiting out its rest (and a fresh picture) before the cover goes up
-    cell_wait: Option<Instant>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
     gpu: Option<Gpu>,
     gpu_area: Option<R>, // GPU path: where the overlay sits on screen
@@ -1155,7 +1152,7 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
-            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, restore_job: None, restore_seq: 0, armed: None, hover_at: None, hover_wait: None, cell_wait: None, surface: None,
+            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, restore_job: None, restore_seq: 0, armed: None, hover_at: None, hover_wait: None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, original_min_animate: None, paused: false, stores: 0,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(), cells: load_cells(),
         }
@@ -1590,21 +1587,16 @@ fn load_persisted(h: HWND) -> Option<Snap> {
             return;
         }
         self.disarm();
-        // a picture this fresh is used as it is. Otherwise the window itself is read (PrintWindow, ~20 ms); a
-        // screen copy costs hundreds of ms on a maximized window, which a click does not have, so that one is
-        // left to a worker that redraws into the overlay when it lands (captured()).
+        // A picture this fresh is used as it is. Otherwise a worker takes a screen copy and redraws into the
+        // overlay when it lands (captured()). Never PrintWindow here: it runs the target app's window procedure
+        // on our UI thread, tens of milliseconds per hover — that is what made a just-opened window feel frozen
+        // and the mouse stutter while the pointer rested near a caption.
         let fresh = self.snaps.get(&key).is_some_and(|s| s.rect == rect && s.at.elapsed() < Duration::from_millis(1000));
         if !fresh {
             let have = self.snaps.get(&key).is_some_and(|s| s.rect == rect);
-            let r = RECT { left: rect.x as i32, top: rect.y as i32, right: rect.right() as i32, bottom: rect.bottom() as i32 };
-            match grab_window(h, r) {
-                Some(img) => self.store(key, img, rect),
-                None => {
-                    self.capture(h, false);
-                    if !have {
-                        return; // nothing drawn yet: the minimize uses whatever the worker brings
-                    }
-                }
+            self.capture(h, false);
+            if !have {
+                return; // nothing drawn yet: the minimize uses whatever the worker brings
             }
         }
         let Some(s) = self.snaps.get(&key) else { return };
@@ -1695,20 +1687,6 @@ fn load_persisted(h: HWND) -> Option<Snap> {
             }
             self.hover_at = Some(Instant::now());
             self.hover_wait = None;
-            // a min button learned from an earlier minimize: the app minimized before our press reached it (or
-            // draws its own title bar). The frame is drawn now; a short rest reveals it, so a pointer merely
-            // passing over on its way to the maximize or close button does not freeze the window.
-            let ht = hit_test(h, x, y);
-            // a learned cell or a real caption button is exact, so a short rest is enough (a click usually comes
-            // 100-300 ms after the pointer arrives); the standard-cell guess covers the whole third button and
-            // waits longer so a pointer passing over it does not freeze the window
-            let exact = cell_hit(&self.cells, h, x, y) || ht == HTMINBUTTON;
-            let guess = min_guess(h, x, y) || ht == 0;
-            if exact || guess {
-                self.arm(h, x, y, if exact { "cell" } else { "guess" }, false, false);
-                self.cell_wait = Some(Instant::now());
-                SetTimer(self.hwnd, TIMER_CELL, if exact { 70 } else { 120 }, None);
-            }
         }
     }
 
@@ -1716,7 +1694,6 @@ fn load_persisted(h: HWND) -> Option<Snap> {
         ARMED_FOR.store(0, Ordering::Relaxed);
         REVEALED.store(false, Ordering::Relaxed);
         REVEAL_MS.store(0, Ordering::Relaxed);
-        self.cell_wait = None;
         HOLD_MS.store(0, Ordering::Relaxed);
         if self.armed.take().is_some() && self.anim.is_none() {
             self.hide_overlay();
@@ -2222,39 +2199,6 @@ fn load_persisted(h: HWND) -> Option<Snap> {
                 self.hover_at = None;
                 if let Some((x, y)) = self.hover_wait.take() {
                     self.hover(x, y);
-                }
-            }
-            GenieEv::Timer(TIMER_CELL) => {
-                unsafe {
-                    let _ = KillTimer(self.hwnd, TIMER_CELL);
-                }
-                // the pointer rested on a learned button: put the frame up before any press can arrive
-                if let Some(since) = self.cell_wait {
-                    if self.anim.is_some() || self.paused || since.elapsed() > Duration::from_millis(3000) {
-                        self.cell_wait = None;
-                    } else {
-                        unsafe {
-                            let mut pt = POINT::default();
-                            let _ = GetCursorPos(&mut pt);
-                            let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-                            let ht = hit_test(h, pt.x, pt.y);
-                            let ready = !h.0.is_null()
-                                && self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize)
-                                && (cell_hit(&self.cells, h, pt.x, pt.y) || min_guess(h, pt.x, pt.y) || ht == HTMINBUTTON || ht == 0);
-                            if !ready {
-                                self.cell_wait = None;
-                            } else if self.snaps.get(&(h.0 as isize)).is_some_and(|s| s.at.elapsed() < Duration::from_millis(1200))
-                                && self.armed.as_ref().is_some_and(|a| !blank_picture(&a.1))
-                            {
-                                self.cell_wait = None;
-                                self.reveal("cell");
-                            } else {
-                                // the fresher picture is still on a worker: look again in a moment
-                                self.capture(h, false);
-                                SetTimer(self.hwnd, TIMER_CELL, 100, None);
-                            }
-                        }
-                    }
                 }
             }
             GenieEv::Timer(_) => {}

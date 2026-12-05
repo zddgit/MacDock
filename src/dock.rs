@@ -2320,7 +2320,10 @@ impl Dock {
 
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
         match e {
-            DockEv::Wake => self.wake(),
+            DockEv::Wake => {
+                crate::taskbar::dismiss_tooltips();
+                self.wake()
+            }
             DockEv::Down => self.on_down(),
             DockEv::Up => return self.on_up(),
             DockEv::RightUp => return self.context_menu(),

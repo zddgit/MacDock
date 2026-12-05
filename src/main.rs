@@ -39,6 +39,8 @@ mod sysctl;
 mod taskbar;
 mod tile;
 mod tray;
+mod tray_host;
+mod tray_native;
 mod update;
 mod widget_cfg;
 mod widget_data;
@@ -564,7 +566,19 @@ if !on && self.dock.config().hide_taskbar {
                             ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
                         }
                     }
-                    Some(menubar::BarAct::Flyout(kind, _, r)) => self.toggle_flyout(kind, r),
+                    Some(menubar::BarAct::Flyout(kind, l, r)) => {
+                        if kind == menubar::Extra::Tray && tray::native_mode() {
+                            // Win+B / Space are injected input. Give MacDock the foreground first: the menu bar
+                            // is MA_NOACTIVATE, so an elevated app could otherwise keep it and UIPI drops it.
+                            if let Some(b) = self.bar.as_ref() {
+                                crate::shell::activate(b.hwnd());
+                            }
+                            let top = self.bar.as_ref().map_or(0, |b| b.bottom_px());
+                            tray::toggle_native((l + (r - l) / 2, top));
+                        } else {
+                            self.toggle_flyout(kind, r);
+                        }
+                    }
                     Some(menubar::BarAct::OpenSettings) => self.open_settings(),
                     None => {}
                 }
@@ -839,6 +853,9 @@ fn main() {
     }
     let genie = cfg.genie.then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.ai_usage, cfg.battery_percent));
+    if cfg.menu_bar && cfg.tray_icons {
+        tray::prewarm(); // no shell window at startup: only the reader thread is warmed
+    }
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});
     }
@@ -958,6 +975,7 @@ fn main() {
         for d in &mut app.secondary { destroy_dock(d); }
         app.dock.shutdown();
         dropfiles::unregister(hwnd);
+        tray::shutdown(); // release the UIA worker's COM objects on its own thread
         taskbar::restore(false);
         let _ = DestroyWindow(hwnd);
     }
