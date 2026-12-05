@@ -6,6 +6,12 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-05
+
+### Added
+- Apps window size in Settings: **Small** (600 × 400), **Medium** (760 × 520, the default) or **Large**
+  (900 × 620). The choice is saved as `AppsSize` in `config.json` and used the next time the Apps window opens.
+
 ## [0.6.5] - 2026-12-05
 
 ### Changed
@@ -368,7 +374,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.6.6...HEAD
+[0.6.6]: https://github.com/zddgit/MacDock/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/zddgit/MacDock/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/zddgit/MacDock/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/zddgit/MacDock/compare/v0.6.2...v0.6.3
