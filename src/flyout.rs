@@ -424,19 +424,7 @@ impl Ui<'_> {
     /// Word-wrapped text; returns the height used.
     pub fn text_wrap(&mut self, x: f32, y: f32, s: &str, size: f32, weight: i32, c: (u8, u8, u8, u8), max_w: f32) -> f32 {
         let lh = self.line_h(size, weight);
-        let mut lines: Vec<String> = Vec::new();
-        let mut cur = String::new();
-        for word in s.split_whitespace() {
-            let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if !cur.is_empty() && self.text_w(&next, size, weight) > max_w {
-                lines.push(std::mem::replace(&mut cur, word.to_string()));
-            } else {
-                cur = next;
-            }
-        }
-        if !cur.is_empty() {
-            lines.push(cur);
-        }
+        let lines = crate::i18n::wrap_lines(s, max_w, |l| self.text_w(l, size, weight));
         for (i, l) in lines.iter().enumerate() {
             self.text(x, y + i as f32 * lh, l, size, weight, c, 0.0);
         }

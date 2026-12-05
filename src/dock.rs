@@ -980,7 +980,7 @@ impl Dock {
         next[pinned_n..].sort_by_key(|i| pos(&i.key));
 
         let mut trash = old.remove("trash").unwrap_or_else(|| {
-            let mut t = Item::new("trash".into(), "Recycle Bin".into(), shell::icon(TRASH, self.icon_px()).map(Rc::new), 1.0);
+            let mut t = Item::new("trash".into(), crate::i18n::t("Recycle Bin").into(), shell::icon(TRASH, self.icon_px()).map(Rc::new), 1.0);
             t.trash = true;
             t.launch = Some(TRASH.into());
             t
@@ -1018,7 +1018,7 @@ impl Dock {
             let dl = self.cfg.extra_str("DownloadsFolder").filter(|d| std::path::Path::new(d).is_dir()).or_else(downloads_dir);
             if let Some(dir) = dl {
                 let mut d = old.remove("downloads").unwrap_or_else(|| {
-                    let mut d = Item::new("downloads".into(), "Downloads".into(), shell::icon(&dir, self.icon_px()).map(Rc::new), 1.0);
+                    let mut d = Item::new("downloads".into(), crate::i18n::t("Downloads").into(), shell::icon(&dir, self.icon_px()).map(Rc::new), 1.0);
                     d.stack = true;
                     d
                 });

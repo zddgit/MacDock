@@ -568,18 +568,24 @@ pub fn window_pid(h: HWND) -> u32 {
 
 /// "Change Icon…": an Open dialog for an image (PNG, ICO, JPG) or an exe / dll / shortcut to take the icon from.
 pub fn pick_icon_file(owner: HWND) -> Option<String> {
-    use windows::core::w;
+    use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        // dialog text follows the interface language; the wide copies stay alive while the specs point at them
+        let names = [
+            HSTRING::from(crate::i18n::t("Icons and images")),
+            HSTRING::from(crate::i18n::t("All files")),
+        ];
+        let title = HSTRING::from(crate::i18n::t("Choose an icon"));
         let types = [
-            COMDLG_FILTERSPEC { pszName: w!("Icons and images"), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk") },
-            COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(names[0].as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk") },
+            COMDLG_FILTERSPEC { pszName: PCWSTR(names[1].as_ptr()), pszSpec: w!("*.*") },
         ];
         d.SetFileTypes(&types).ok()?;
-        d.SetTitle(w!("Choose an icon")).ok()?;
+        d.SetTitle(PCWSTR(title.as_ptr())).ok()?;
         d.Show(owner).ok()?;
         let item = d.GetResult().ok()?;
         let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

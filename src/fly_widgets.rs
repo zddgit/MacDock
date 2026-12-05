@@ -552,6 +552,24 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn edit_widgets_snapshot_zh() {
+        crate::i18n::set("zh");
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut e = EditWidgets::new(0);
+        e.cfg = WidgetCfg::default();
+        e.cfg.tiles.push(Tile { kind: "countdown".into(), size: Size::Wide, accent: 1, text: "圣诞节".into(), date: String::new() });
+        e.cfg.tiles.push(Tile::new("weather"));
+        e.sel = Some(4);
+        e.edit = Some((1, "12-2".into()));
+        let (w, h, px) = crate::flyout::snapshot(&mut e, 1.5);
+        assert!(crate::gfx::save_png("target/edit_widgets_zh.png", w, h, &px));
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    #[ignore]
     fn edit_widgets_snapshot() {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);

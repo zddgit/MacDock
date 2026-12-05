@@ -706,6 +706,20 @@ mod tests {
     #[test]
     #[ignore]
     fn apps_snapshot() {
+        apps_shot("apps");
+    }
+
+    /// The Apps window with Chinese titles and categories: target/apps_zh.png
+    /// (cargo test apps_snapshot_zh -- --ignored).
+    #[test]
+    #[ignore]
+    fn apps_snapshot_zh() {
+        crate::i18n::set("zh");
+        apps_shot("apps_zh");
+        crate::i18n::set("en");
+    }
+
+    fn apps_shot(file: &str) {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -715,7 +729,7 @@ mod tests {
         a.pick_up();
         assert!(a.apps.len() > 10, "only {} apps", a.apps.len());
         let (w, h, px) = crate::flyout::snapshot_glass(&mut a, 1.25);
-        let path = format!(r"{}\target\apps.png", env!("CARGO_MANIFEST_DIR"));
+        let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, w, h, &px));
     }
 }

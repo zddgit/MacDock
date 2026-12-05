@@ -63,7 +63,7 @@ pub struct Config {
     pub hide_speed: f64,
     /// Snap instead of animating: magnification, auto-hide and a very short minimize.
     pub reduce_motion: bool,
-    /// Interface language: "auto" (follow Windows), "en" or "id".
+    /// Interface language: "auto" (follow Windows), "en", "id" or "zh".
     pub language: String,
     /// All apps: "apps" (the macOS 26 Apps window, the default) or "classic" (the full-screen Launchpad).
     pub launchpad_style: String,

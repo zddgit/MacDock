@@ -754,16 +754,30 @@ pub fn compact(n: f64) -> String {
     }
 }
 
-/// 8100 s → "2h 15m", 300 → "5m", 3 days → "3d 4h"
+/// 8100 s → "2h 15m", 300 → "5m", 3 days → "3d 4h" ("2 小时 15 分钟" in Chinese)
 pub fn span(secs: i64) -> String {
     let s = secs.max(0);
     let (d, h, m) = (s / 86400, s % 86400 / 3600, s % 3600 / 60);
+    let zh = crate::i18n::is_zh();
     if d > 0 {
-        format!("{d}d {h}h")
+        if zh {
+            format!("{d} 天 {h} 小时")
+        } else {
+            format!("{d}d {h}h")
+        }
     } else if h > 0 {
-        format!("{h}h {m:02}m")
+        if zh {
+            format!("{h} 小时 {m:02} 分钟")
+        } else {
+            format!("{h}h {m:02}m")
+        }
     } else {
-        format!("{}m", m.max(if s > 0 { 1 } else { 0 }))
+        let m = m.max(if s > 0 { 1 } else { 0 });
+        if zh {
+            format!("{m} 分钟")
+        } else {
+            format!("{m}m")
+        }
     }
 }
 

@@ -11,6 +11,7 @@ use windows::Storage::Streams::DataReader;
 
 use crate::fly_wifi::{self, spawn};
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
+use crate::i18n::t;
 use crate::menubar::net;
 use crate::sysctl;
 
@@ -326,28 +327,28 @@ impl Content for ControlCenter {
         let right_h = 2.0 * (10.0 + row_h + 10.0) + 8.0;
         tile(ui, 0.0, 0.0, col, right_h);
         let wifi_sub = st.wifi_sub.clone();
-        toggle(ui, 10.0, 10.0, col - 20.0, '\u{E701}', "Wi-Fi", &wifi_sub, st.wifi_on, ID_WIFI_DOT, ID_WIFI_TEXT);
+        toggle(ui, 10.0, 10.0, col - 20.0, '\u{E701}', t("Wi-Fi"), t(&wifi_sub), st.wifi_on, ID_WIFI_DOT, ID_WIFI_TEXT);
         let bt_sub = match st.bt {
             None if st.bt_looked => "Unavailable",
             None => "",
             Some(true) => "On",
             Some(false) => "Off",
         };
-        toggle(ui, 10.0, 10.0 + row_h + 10.0, col - 20.0, '\u{E702}', "Bluetooth", bt_sub, st.bt == Some(true), ID_BT_DOT, ID_BT_TEXT);
+        toggle(ui, 10.0, 10.0 + row_h + 10.0, col - 20.0, '\u{E702}', t("Bluetooth"), t(bt_sub), st.bt == Some(true), ID_BT_DOT, ID_BT_TEXT);
 
         let rx = col + 8.0;
         let th = 10.0 + row_h + 10.0;
         tile(ui, rx, 0.0, col, th);
-        toggle(ui, rx + 10.0, 10.0, col - 20.0, '\u{E708}', "Dark Mode", if self.dark { "On" } else { "Off" }, self.dark, ID_DARK, ID_DARK);
+        toggle(ui, rx + 10.0, 10.0, col - 20.0, '\u{E708}', t("Dark Mode"), t(if self.dark { "On" } else { "Off" }), self.dark, ID_DARK, ID_DARK);
         tile(ui, rx, th + 8.0, col, th);
         let mode = sysctl::POWER_MODES[self.power].0;
         let saver = st.saver.unwrap_or(self.saver);
-        let power_sub = if saver { format!("{mode} · Saver") } else { mode.to_string() };
+        let power_sub = if saver { crate::i18n::fill("{} · Saver", t(mode)) } else { t(mode).to_string() };
         let pg = match self.power {
             0 => '\u{EC0A}',
             _ => '\u{E945}',
         };
-        toggle(ui, rx + 10.0, th + 8.0 + 10.0, col - 20.0, pg, "Power Mode", &power_sub, self.power != 1 || saver, ID_POWER_DOT, ID_POWER_TEXT);
+        toggle(ui, rx + 10.0, th + 8.0 + 10.0, col - 20.0, pg, t("Power Mode"), &power_sub, self.power != 1 || saver, ID_POWER_DOT, ID_POWER_TEXT);
         let mut y = right_h + 8.0;
 
         // display and sound
@@ -358,7 +359,7 @@ impl Content for ControlCenter {
             }
             let h = 10.0 + title_h + 8.0 + 26.0 + 10.0;
             tile(ui, 0.0, y, w, h);
-            ui.text(12.0, y + 10.0, title, 12.5, 600, white(0xF2), 0.0);
+            ui.text(12.0, y + 10.0, t(title), 12.5, 600, white(0xF2), 0.0);
             let sy = y + 10.0 + title_h + 8.0;
             let v = self.drag.filter(|d| d.0 == id).map(|d| d.1).or(v).unwrap_or(0.0);
             let g = if id == ID_BRIGHT {

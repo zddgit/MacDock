@@ -242,12 +242,13 @@ fn net_now() -> Option<Net> {
 }
 
 fn clock_text() -> String {
-    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let t = unsafe { GetLocalTime() };
-    format!(
-        "{} {} {}   {:02}:{:02}",
-        DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12], t.wHour, t.wMinute
+    crate::i18n::clock(
+        t.wDayOfWeek as usize % 7,
+        t.wMonth as i32,
+        t.wDay as i32,
+        t.wHour,
+        t.wMinute,
     )
 }
 
@@ -392,7 +393,7 @@ impl MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, tray, battery_pct,
             ai, ai_gen: u64::MAX, ai_label: String::new(), ai_pct: None, ai_live: false,
             surface: None, dark_text: false, slots: Vec::new(), hover: None, open: None, target: HWND::default(),
-            app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), update: false, battery: b, net: n,
+            app_name: crate::i18n::t("File Explorer").into(), names: HashMap::new(), clock: clock_text(), update: false, battery: b, net: n,
             tracking: false, dirty: true, auto_hide_dock: false,
         }
     }
@@ -517,9 +518,9 @@ impl MenuBar {
                 let aumid = shell::window_aumid(h).or(aumid);
                 let is = |suffix: &str| exe.as_deref().is_some_and(|e| e.to_lowercase().ends_with(suffix));
                 let name = if is("\\explorer.exe") {
-                    "File Explorer".to_string()
+                    crate::i18n::t("File Explorer").to_string()
                 } else {
-                    shell::friendly_name(exe.as_deref(), aumid.as_deref(), "File Explorer")
+                    shell::friendly_name(exe.as_deref(), aumid.as_deref(), crate::i18n::t("File Explorer"))
                 };
                 // a bare exe name ("notepad") reads better capitalized, like a real app name
                 let mut c = name.chars();
@@ -901,12 +902,12 @@ impl MenuBar {
                 let _ = SetSuspendState(false, false, false);
             },
             Do::Restart => {
-                if confirm(self.hwnd, "Restart now?") {
+                if confirm(self.hwnd, crate::i18n::t("Restart now?")) {
                     shell::run_hidden("shutdown.exe", "/r /t 0");
                 }
             }
             Do::ShutDown => {
-                if confirm(self.hwnd, "Shut down now?") {
+                if confirm(self.hwnd, crate::i18n::t("Shut down now?")) {
                     shell::run_hidden("shutdown.exe", "/s /t 0");
                 }
             }
@@ -943,8 +944,8 @@ impl MenuBar {
                         self.update = true;
                         return self.offer_update(&v, &url);
                     }
-                    Ok(None) => inform(self.hwnd, &format!("MacDock {cur} is the latest version.")),
-                    Err(e) => inform(self.hwnd, &format!("Could not check for updates: {e}.")),
+                    Ok(None) => inform(self.hwnd, &crate::i18n::fill("MacDock {} is the latest version.", cur)),
+                    Err(e) => inform(self.hwnd, &crate::i18n::fill("Could not check for updates: {}.", &e)),
                 }
                 self.update = crate::update::available().is_some();
                 self.dirty = true;
@@ -958,12 +959,7 @@ impl MenuBar {
     /// "Install and restart" (the exe is swapped in place, see update::install), or the release page.
     fn offer_update(&mut self, v: &str, url: &str) -> Option<BarAct> {
         let cur = crate::update::CURRENT;
-        let q = format!("MacDock {v} is available (you have {cur}).
-
-Install it now? MacDock downloads it, checks it and restarts.
-
-Yes: install and restart
-No: open the release page");
+        let q = crate::i18n::update_offer(v, cur);
         let t = shell::wide(&q);
         let answer = unsafe { MessageBoxW(self.hwnd, windows::core::PCWSTR(t.as_ptr()), w!("MacDock"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST) };
         if answer == IDNO {
@@ -991,9 +987,7 @@ No: open the release page");
         match crate::update::take_install()? {
             Ok(_) => Some(BarAct::Restart),
             Err((v, url, e)) => {
-                if confirm(self.hwnd, &format!("Could not install MacDock {v}: {e}.
-
-Open the release page to update by hand?")) {
+                if confirm(self.hwnd, &crate::i18n::update_failed(&v, &e)) {
                     shell::launch(&url);
                 }
                 None

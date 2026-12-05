@@ -702,7 +702,7 @@ impl Widgets {
             let tw = w - h - 20.0 * u;
             self.text(pm, tr(DAYS[t.wDayOfWeek as usize % 7]), 12.0, 700, self.accent(i), 0xFF, tx, y + 34.0 * u, 0);
             self.text_fit(pm, &format!("{:02}:{:02}", t.wHour, t.wMinute), 44.0, 300, WHITE, 0xFF, tx - 2.0 * u, y + 52.0 * u, 0, tw);
-            let date = format!("{} {}", t.wDay, tr(MONTHS[(t.wMonth as usize + 11) % 12]));
+            let date = crate::i18n::day_month(t.wDay as i32, t.wMonth as i32);
             self.text_fit(pm, &date, 13.0, 600, WHITE, 0xB0, tx, y + h - 48.0 * u, 0, tw);
         }
     }
@@ -718,7 +718,7 @@ impl Widgets {
         let time = format!("{:02}:{:02}", t.wHour, t.wMinute);
         let ty = if Self::wide(r) { y + (h - self.line_h(big, 300)) / 2.0 } else { y + pad + 24.0 * u * k };
         self.text_fit(pm, &time, big, 300, WHITE, 0xFF, x + pad - 2.0 * u, ty, 0, w - 2.0 * pad);
-        let date = format!("{} {}", t.wDay, tr(MONTHS[(t.wMonth as usize + 11) % 12]));
+        let date = crate::i18n::day_month(t.wDay as i32, t.wMonth as i32);
         self.text(pm, &date, 13.0 * k.sqrt(), 600, WHITE, 0xB0, x + pad, y + h - pad - 18.0 * u * k.sqrt(), 0);
     }
 
@@ -728,7 +728,7 @@ impl Widgets {
         let pad = 16.0 * u;
         let t = d.t;
         let acc = self.accent(i);
-        let month = format!("{} {}", tr(MONTHS[(t.wMonth as usize + 11) % 12]), t.wYear);
+        let month = crate::i18n::month_year(t.wMonth as i32, t.wYear as i32);
         if Self::wide(r) || self.k(r) > 1.5 {
             // the day on the left (or on top), the month beside (or under) it
             let wide = Self::wide(r);
@@ -878,7 +878,7 @@ impl Widgets {
             n if n > 0 => (n.to_string(), tr("days to go").to_string()),
             n => ((-n).to_string(), tr("days ago").to_string()),
         };
-        let when = format!("{td} {} {ty}", tr(MONTHS[(tm - 1) as usize]));
+        let when = crate::i18n::date_ymd(ty, tm, td);
         if Self::wide(r) {
             let nw = self.text(pm, &num, 64.0, 300, WHITE, 0xFF, x + pad - 2.0 * u, y + (h - self.line_h(64.0, 300)) / 2.0 - 6.0 * u, 0);
             let tx = x + pad + nw + 16.0 * u;
@@ -991,7 +991,7 @@ impl Widgets {
         // every known limit, the fullest first
         let mut limits: Vec<(String, f64)> = s
             .providers()
-            .flat_map(|p| p.limits.iter().map(move |l| (format!("{} {}", p.name, l.label), l.used)))
+            .flat_map(|p| p.limits.iter().map(move |l| (format!("{} {}", p.name, crate::i18n::limit_label(&l.label)), l.used)))
             .collect();
         limits.sort_by(|a, b| b.1.total_cmp(&a.1));
         let level = |v: f64| if v >= 90.0 { RED } else if v >= 70.0 { YELLOW } else { acc };
@@ -1327,7 +1327,7 @@ impl Widgets {
         let body = if self.cfg.glass == "vivid" { self.scene_card(pm, r, c0, c1) } else { gfx::rrect(x, y, w, h, RADIUS * u) };
         let Some(body) = body else { return };
         let deg = |v: f64| if v.is_nan() { "–".to_string() } else { format!("{:.0}°", v) };
-        let hl = format!("H:{}  L:{}", deg(wx.hi), deg(wx.lo));
+        let hl = crate::i18n::fill2("H:{}  L:{}", &deg(wx.hi), &deg(wx.lo));
         // what comes next, so a drizzle icon at 32° explains itself: "Rain likely at 17:00"
         let next = match wx.rain_at {
             Some((hr, _)) => format!("{} {hr:02}:00", tr("Rain likely at")),
@@ -1771,6 +1771,17 @@ mod tests {
             shot(name, vec![tile(Small), tile(Wide)], 4, "frosted");
         }
         WX.with(|w| *w.borrow_mut() = None);
+    }
+
+    /// Chinese labels and date formats: target/widgets_zh.png (cargo test widgets_snapshot_zh -- --ignored).
+    #[test]
+    #[ignore]
+    fn widgets_snapshot_zh() {
+        use crate::widget_cfg::{Size::*, Tile};
+        crate::i18n::set("zh");
+        let tile = |k: &str, s| Tile { size: s, text: if k == "weather" { "上海".into() } else { String::new() }, ..Tile::new(k) };
+        shot("zh", ["digital_clock", "date", "month", "countdown", "battery", "system", "now_playing", "ai_usage", "notes", "tasks", "weather"].iter().map(|k| tile(k, Small)).collect(), 4, "frosted");
+        crate::i18n::set("en");
     }
 
     #[test]

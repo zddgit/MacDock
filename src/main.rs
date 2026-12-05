@@ -786,18 +786,14 @@ fn main() {
     if _single.is_none() {
         return;
     }
+    let cfg = Config::load();
+    i18n::set(&cfg.language);
     if low_integrity() {
         // Explorer refuses AppBars from a low-integrity process and %APPDATA% is read-only to it: this happens
         // when the exe sits in a folder with a Low Mandatory Label (e.g. a sandboxed build folder)
         unsafe {
-            MessageBoxW(
-                None,
-                w!("MacDock is running at low integrity, so it cannot reserve screen space or save settings.
-
-Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDock) and start it from there."),
-                w!("MacDock"),
-                MB_OK | MB_ICONWARNING,
-            );
+            let msg = crate::shell::wide(i18n::low_integrity_warning());
+            MessageBoxW(None, windows::core::PCWSTR(msg.as_ptr()), w!("MacDock"), MB_OK | MB_ICONWARNING);
         }
     }
     unsafe {
@@ -805,8 +801,6 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
-    let cfg = Config::load();
-    i18n::set(&cfg.language);
     if cfg.hide_taskbar {
         taskbar::hide();
     }

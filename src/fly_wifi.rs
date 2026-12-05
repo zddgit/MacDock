@@ -256,11 +256,11 @@ impl WifiFly {
     }
 
     fn join(&mut self, ssid: String, secured: bool, password: Option<String>) {
-        self.st.lock().unwrap().status = format!("Joining {ssid}…");
+        self.st.lock().unwrap().status = crate::i18n::fill("Joining {}…", &ssid);
         self.run(move |st| {
             let Some(ad) = adapter() else { return };
             let Some(n) = find_net(&ad, &ssid) else {
-                st.lock().unwrap().status = format!("{ssid} is out of range.");
+                st.lock().unwrap().status = crate::i18n::fill("{} is out of range.", &ssid);
                 return;
             };
             let r = match &password {
@@ -283,7 +283,7 @@ impl WifiFly {
             }
             let mut s = st.lock().unwrap();
             if password.is_some() {
-                s.status = if status == WiFiConnectionStatus::InvalidCredential { "Wrong password.".into() } else { format!("Couldn't join ({}).", status_name(status)) };
+                s.status = if status == WiFiConnectionStatus::InvalidCredential { crate::i18n::t("Wrong password.").into() } else { crate::i18n::fill("Couldn't join ({}).", &status_name(status)) };
             } else if secured
                 && [WiFiConnectionStatus::InvalidCredential, WiFiConnectionStatus::UnspecifiedFailure, WiFiConnectionStatus::AccessRevoked].contains(&status)
             {
@@ -291,7 +291,7 @@ impl WifiFly {
                 s.status.clear();
                 s.expanded = Some(ssid.clone());
             } else {
-                s.status = format!("Couldn't join {ssid} ({}).", status_name(status));
+                s.status = crate::i18n::fill2("Couldn't join {} ({}).", &ssid, &status_name(status));
             }
         });
     }
@@ -405,7 +405,7 @@ impl Content for WifiFly {
         let w = ui.w;
         let st = self.st.lock().unwrap();
         // header
-        ui.text_mid(8.0, 10.0, "Wi-Fi", 13.5, 600, white(0xF2), 0.0);
+        ui.text_mid(8.0, 10.0, t("Wi-Fi"), 13.5, 600, white(0xF2), 0.0);
         ui.switch(ID_SWITCH, w - 4.0 - 36.0, 0.0, st.on);
         if st.on {
             // refresh, or a spinner while a scan runs (macOS shows one next to the list as it fills)
@@ -529,7 +529,20 @@ mod tests {
     #[test]
     #[ignore]
     fn wifi_snapshot() {
-        for (scanning, file) in [(true, "wifi_scan"), (false, "wifi_idle")] {
+        wifi_shots("wifi_scan", "wifi_idle");
+    }
+
+    /// The same panel with Chinese labels: target/wifi_zh.png (cargo test wifi_snapshot_zh -- --ignored).
+    #[test]
+    #[ignore]
+    fn wifi_snapshot_zh() {
+        crate::i18n::set("zh");
+        wifi_shots("wifi_scan_zh", "wifi_zh");
+        crate::i18n::set("en");
+    }
+
+    fn wifi_shots(scan_file: &str, idle_file: &str) {
+        for (scanning, file) in [(true, scan_file), (false, idle_file)] {
             let mut f = WifiFly::new();
             {
                 let mut s = f.st.lock().unwrap();

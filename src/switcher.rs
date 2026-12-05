@@ -126,7 +126,7 @@ impl Switcher {
             let (name, icon) = self.icons.entry(key.clone()).or_insert_with(|| {
                 let mut name = shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title);
                 if name.eq_ignore_ascii_case("explorer") {
-                    name = "File Explorer".into();
+                    name = crate::i18n::t("File Explorer").into();
                 } else if name.chars().next().is_some_and(|c| c.is_lowercase()) {
                     let mut c = name.chars();
                     name = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default(); // exe stem "code" -> "Code"

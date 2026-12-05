@@ -264,7 +264,7 @@ pub fn weather(city: &str) -> (Option<Result<Weather, String>>, u64) {
 /// 5 snow, 6 thunder.
 pub fn describe(code: u32) -> (&'static str, u8) {
     match code {
-        0 => ("Clear", 0),
+        0 => ("Clear Sky", 0),
         1 => ("Mostly Clear", 1),
         2 => ("Partly Cloudy", 1),
         3 => ("Cloudy", 2),

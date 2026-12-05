@@ -38,7 +38,7 @@ pub enum Key {
     HideDelay,
     HideSpeed,
     ReduceMotion,
-    /// 0 auto, 1 English, 2 Indonesian
+    /// 0 auto, 1 English, 2 Indonesian, 3 Simplified Chinese
     Language,
     /// 0 the Apps window, 1 the classic full-screen Launchpad
     LaunchpadStyle,
@@ -60,8 +60,8 @@ pub enum Change {
     EditWidgets(usize),
 }
 
-const LANGS: [&str; 3] = ["auto", "en", "id"];
-const LANG_NAMES: [&str; 3] = ["Auto", "English", "Indonesia"];
+const LANGS: [&str; 4] = ["auto", "en", "id", "zh"];
+const LANG_NAMES: [&str; 4] = ["Auto", "English", "Indonesia", "简体中文"];
 const STYLES: [&str; 2] = ["apps", "classic"];
 const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
@@ -440,17 +440,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
 fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     // same wrapping as text_wrap, measured only
     let max_w = w - 2.0 * INSET;
-    let mut lines = 1;
-    let mut cur = String::new();
-    for word in s.split_whitespace() {
-        let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-        if !cur.is_empty() && ui.text_w(&next, 11.5, 400) > max_w {
-            lines += 1;
-            cur = word.to_string();
-        } else {
-            cur = next;
-        }
-    }
+    let lines = crate::i18n::wrap_lines(s, max_w, |l| ui.text_w(l, 11.5, 400)).len();
     lines as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
@@ -658,6 +648,8 @@ mod tests {
         assert_eq!(c.icon_size, 48.0);
         assert!(apply(&mut c, Key::Language, 2.0));
         assert_eq!(c.language, "id");
+        assert!(apply(&mut c, Key::Language, 3.0));
+        assert_eq!(c.language, "zh");
         c.reduce_motion = true;
         reset_animations(&mut c);
         assert!(!c.reduce_motion);
@@ -695,7 +687,7 @@ mod tests {
     #[test]
     #[ignore]
     fn snapshot() {
-        for (lang, file) in [("en", "settings"), ("id", "settings_id")] {
+        for (lang, file) in [("en", "settings"), ("id", "settings_id"), ("zh", "settings_zh")] {
             crate::i18n::set(lang);
             let mut s = Settings::new(&Config::default());
             s.cfg.menu_bar = false; // show the restart state
