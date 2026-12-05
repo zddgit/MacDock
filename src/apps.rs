@@ -92,33 +92,54 @@ pub(crate) fn remember(spec: &str) {
     let mut r = load_recents();
     r.retain(|s| s != spec);
     r.insert(0, spec.to_string());
-    r.truncate(COLS * 2);
+    r.truncate(RECENTS_MAX);
     let _ = std::fs::create_dir_all(crate::config::dir());
     let _ = std::fs::write(recents_path(), r.join("\n"));
 }
 
-const W: f32 = 560.0;
+const W: f32 = 760.0;
 const PAD: (f32, f32) = (16.0, 12.0);
 /// the content's fixed height: the window doesn't change size as the list changes
-const H: f32 = 372.0;
-const COLS: usize = 7;
+const H: f32 = 520.0;
+const COLS: usize = 9;
 const HEAD_LINE: f32 = 31.0;
 const CHIP_Y: f32 = 39.0;
 const CHIP_H: f32 = 21.0;
 const GRID_Y: f32 = 68.0;
-const CELL_H: f32 = 72.0;
-const ICON: f32 = 42.0;
+const CELL_H: f32 = 84.0;
+const ICON: f32 = 46.0;
 /// the line between the recent row and the rest
 const DIVIDER_H: f32 = 13.0;
 /// a mouse wheel notch scrolls this far; touchpad units move the list this many DIPs each
 const NOTCH: f32 = 72.0;
 const TOUCH: f32 = 0.55;
 const TOUCH_END_MS: u128 = 90;
+/// recent apps kept between opens
+const RECENTS_MAX: usize = 20;
 
 const ID_SEARCH: u32 = 1;
 const ID_MORE: u32 = 2;
 const ID_CHIP: u32 = 10; // 10.. the category chips
 const ID_APP: u32 = 100; // 100.. the cells drawn, an index into `cells`
+
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub w: f32,
+    pub h: f32,
+    pub cols: usize,
+    pub cell_h: f32,
+    pub icon: f32,
+}
+
+impl Size {
+    pub fn from_name(name: &str) -> Size {
+        match name {
+            "small" => Size { w: 600.0, h: 400.0, cols: 7, cell_h: 76.0, icon: 42.0 },
+            "large" => Size { w: 900.0, h: 620.0, cols: 10, cell_h: 90.0, icon: 50.0 },
+            _ => Size { w: W, h: H, cols: COLS, cell_h: CELL_H, icon: ICON },
+        }
+    }
+}
 
 pub struct Apps {
     apps: Vec<App>,
@@ -151,22 +172,28 @@ pub struct Apps {
     changed: Option<Instant>,
     last_tick: Option<Instant>,
     motion: bool,
+    size: Size,
 }
 
 impl Apps {
-    pub fn new(motion: bool) -> Apps {
-        let mut a = Apps::empty(Vec::new(), load_recents(), motion);
+    pub fn new(motion: bool, size: &str) -> Apps {
+        let mut a = Apps::empty_sized(Vec::new(), load_recents(), motion, Size::from_name(size));
         a.pick_up();
         refresh();
         a
     }
 
+    #[cfg(test)]
     fn empty(apps: Vec<App>, recent_specs: Vec<String>, motion: bool) -> Apps {
+        Self::empty_sized(apps, recent_specs, motion, Size::from_name("medium"))
+    }
+
+    fn empty_sized(apps: Vec<App>, recent_specs: Vec<String>, motion: bool, size: Size) -> Apps {
         Apps {
             apps, cat_of: Vec::new(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
             shown: Vec::new(), sel: 0, kb: false, scroll: 0.0, target: 0.0, max_scroll: 0.0, chip_scroll: 0.0,
             chip_max: 0.0, over_chips: false, touch: None, focus: true, focus_t: 1.0, blink: Instant::now(),
-            changed: None, last_tick: None, motion,
+            changed: None, last_tick: None, motion, size,
         }
     }
 
@@ -194,32 +221,32 @@ impl Apps {
         } else if let Some(c) = self.cat {
             self.shown = (0..self.apps.len()).filter(|&i| self.cat_of[i] == c).collect();
         } else {
-            self.recent = self.recent_specs.iter().filter_map(|s| self.apps.iter().position(|a| &a.spec == s)).take(COLS).collect();
+            self.recent = self.recent_specs.iter().filter_map(|s| self.apps.iter().position(|a| &a.spec == s)).take(self.size.cols).collect();
             self.shown = (0..self.apps.len()).collect();
         }
         let n = self.recent.len() + self.shown.len();
         self.sel = self.sel.min(n.saturating_sub(1));
-        self.max_scroll = (self.list_h() - (H - GRID_Y)).max(0.0);
+        self.max_scroll = (self.list_h() - (self.size.h - GRID_Y)).max(0.0);
         self.target = self.target.clamp(0.0, self.max_scroll);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
     }
 
     fn top_of_rest(&self) -> f32 {
-        if self.recent.is_empty() { 4.0 } else { 4.0 + CELL_H + DIVIDER_H }
+        if self.recent.is_empty() { 4.0 } else { 4.0 + self.size.cell_h + DIVIDER_H }
     }
 
     fn list_h(&self) -> f32 {
-        self.top_of_rest() + self.shown.len().div_ceil(COLS) as f32 * CELL_H + 8.0
+        self.top_of_rest() + self.shown.len().div_ceil(self.size.cols) as f32 * self.size.cell_h + 8.0
     }
 
     /// Where cell `i` of recent ++ shown sits in the list (DIPs from the list's top).
     fn cell_xy(&self, i: usize, cw: f32) -> (f32, f32) {
-        let cell_w = cw / COLS as f32;
+        let cell_w = cw / self.size.cols as f32;
         if i < self.recent.len() {
             (i as f32 * cell_w, 4.0)
         } else {
             let j = i - self.recent.len();
-            ((j % COLS) as f32 * cell_w, self.top_of_rest() + (j / COLS) as f32 * CELL_H)
+            ((j % self.size.cols) as f32 * cell_w, self.top_of_rest() + (j / self.size.cols) as f32 * self.size.cell_h)
         }
     }
 
@@ -274,19 +301,19 @@ impl Apps {
         // up and down from the recent row go to the same column in the next row, and back
         let s = self.sel as i32;
         let r = self.recent.len() as i32;
-        let next = if d.abs() == COLS as i32 && r > 0 && (s < r) != (s + d < r) {
-            if d > 0 { r + s % COLS as i32 } else { (s - r) % COLS as i32 }
+        let next = if d.abs() == self.size.cols as i32 && r > 0 && (s < r) != (s + d < r) {
+            if d > 0 { r + s % self.size.cols as i32 } else { (s - r) % self.size.cols as i32 }
         } else {
             s + d
         };
         self.sel = next.clamp(0, n as i32 - 1) as usize;
         // keep it in view
-        let (_, y) = self.cell_xy(self.sel, W - 2.0 * PAD.0);
-        let view = H - GRID_Y;
+        let (_, y) = self.cell_xy(self.sel, self.size.w - 2.0 * PAD.0);
+        let view = self.size.h - GRID_Y;
         if y < self.target {
             self.target = (y - 4.0).max(0.0);
-        } else if y + CELL_H > self.target + view {
-            self.target = (y + CELL_H - view + 8.0).min(self.max_scroll);
+        } else if y + self.size.cell_h > self.target + view {
+            self.target = (y + self.size.cell_h - view + 8.0).min(self.max_scroll);
         }
         if !self.motion {
             self.scroll = self.target;
@@ -376,30 +403,32 @@ impl Apps {
         let Some(ai) = self.app_of(i) else { return };
         let a = &self.apps[ai];
         let id = ID_APP + i as u32;
-        let ix = x + (cell_w - ICON) / 2.0;
+        let icon = self.size.icon;
+        let cell_h = self.size.cell_h;
+        let ix = x + (cell_w - icon) / 2.0;
         let iy = y + 4.0;
-        ui.hit(id, x + 4.0, y, cell_w - 8.0, CELL_H - 4.0);
+        ui.hit(id, x + 4.0, y, cell_w - 8.0, cell_h - 4.0);
         if self.kb && i == self.sel {
-            ui.fill(x + 4.0, y - 1.0, cell_w - 8.0, CELL_H - 2.0, 10.0, white(0x2E));
+            ui.fill(x + 4.0, y - 1.0, cell_w - 8.0, cell_h - 2.0, 10.0, white(0x2E));
         }
         match &a.icon {
-            Some(img) => ui.image(img, ix, iy, ICON, ICON),
-            None => ui.fill(ix + ICON * 0.08, iy + ICON * 0.08, ICON * 0.84, ICON * 0.84, ICON * 0.22, white(0x1F)),
+            Some(img) => ui.image(img, ix, iy, icon, icon),
+            None => ui.fill(ix + icon * 0.08, iy + icon * 0.08, icon * 0.84, icon * 0.84, icon * 0.22, white(0x1F)),
         }
         if ui.pressed == Some(id) {
-            ui.fill(ix + ICON * 0.06, iy + ICON * 0.06, ICON * 0.88, ICON * 0.88, ICON * 0.22, (0, 0, 0, 0x55));
+            ui.fill(ix + icon * 0.06, iy + icon * 0.06, icon * 0.88, icon * 0.88, icon * 0.22, (0, 0, 0, 0x55));
         }
         let max = cell_w - 8.0;
         let tw = ui.text_w(&a.name, 10.5, 400).min(max);
-        let (tx, ty) = (x + (cell_w - tw) / 2.0, iy + ICON + 5.0);
+        let (tx, ty) = (x + (cell_w - tw) / 2.0, iy + icon + 5.0);
         ui.text(tx, ty + 0.8, &a.name, 10.5, 400, (0, 0, 0, 0x48), max);
         ui.text(tx, ty, &a.name, 10.5, 400, white(0xF0), max);
     }
 
     fn draw_grid(&mut self, ui: &mut Ui) {
         let cw = ui.w;
-        let cell_w = cw / COLS as f32;
-        let view = H - GRID_Y;
+        let cell_w = cw / self.size.cols as f32;
+        let view = self.size.h - GRID_Y;
         if self.recent.is_empty() && self.shown.is_empty() {
             let msg = t(if self.apps.is_empty() { "Loading apps…" } else { "No Results" });
             let mw = ui.text_w(msg, 15.0, 500);
@@ -415,7 +444,7 @@ impl Apps {
         ui.layer(-6.0, GRID_Y, cw + 12.0, view + 6.0, 0.2 + 0.8 * e, 0.97 + 0.03 * e, fade, |ui| {
             let base = GRID_Y - scroll;
             if !this.recent.is_empty() {
-                let dy = base + 4.0 + CELL_H + DIVIDER_H / 2.0 - 2.0;
+                let dy = base + 4.0 + this.size.cell_h + DIVIDER_H / 2.0 - 2.0;
                 if dy > GRID_Y - 2.0 && dy < GRID_Y + view {
                     ui.line(0.0, dy, cw, dy, 1.0, white(0x1F));
                 }
@@ -424,7 +453,7 @@ impl Apps {
             for i in 0..n {
                 let (x, y) = this.cell_xy(i, cw);
                 let y = base + y;
-                if y + CELL_H < GRID_Y - 2.0 {
+                if y + this.size.cell_h < GRID_Y - 2.0 {
                     continue;
                 }
                 if y > GRID_Y + view {
@@ -465,7 +494,7 @@ impl Apps {
 
 impl Content for Apps {
     fn width(&self) -> f32 {
-        W + 2.0 * MARGIN
+        self.size.w + 2.0 * MARGIN
     }
 
     fn padding(&self) -> (f32, f32) {
@@ -473,7 +502,7 @@ impl Content for Apps {
     }
 
     fn glass(&self) -> Option<f32> {
-        Some(H)
+        Some(self.size.h)
     }
 
     fn motion(&self) -> bool {
@@ -529,7 +558,7 @@ impl Content for Apps {
         self.draw_header(ui);
         self.draw_chips(ui);
         self.draw_grid(ui);
-        H
+        self.size.h
     }
 
     fn hover(&mut self, id: Option<u32>) {
@@ -611,10 +640,10 @@ impl Content for Apps {
         match vk {
             0x25 => self.move_sel(-1),
             0x27 => self.move_sel(1),
-            0x26 => self.move_sel(-(COLS as i32)),
-            0x28 => self.move_sel(COLS as i32),
-            0x21 => self.scroll_by(-(H - GRID_Y) * 0.8, false),
-            0x22 => self.scroll_by((H - GRID_Y) * 0.8, false),
+            0x26 => self.move_sel(-(self.size.cols as i32)),
+            0x28 => self.move_sel(self.size.cols as i32),
+            0x21 => self.scroll_by(-(self.size.h - GRID_Y) * 0.8, false),
+            0x22 => self.scroll_by((self.size.h - GRID_Y) * 0.8, false),
             0x24 => self.scroll_by(-self.max_scroll - 100.0, false),
             0x23 => self.scroll_by(self.max_scroll + 100.0, false),
             _ => {}
@@ -733,3 +762,4 @@ mod tests {
         assert!(crate::gfx::save_png(&path, w, h, &px));
     }
 }
+

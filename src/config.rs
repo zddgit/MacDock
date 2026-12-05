@@ -67,6 +67,8 @@ pub struct Config {
     pub language: String,
     /// All apps: "apps" (the macOS 26 Apps window, the default) or "classic" (the full-screen Launchpad).
     pub launchpad_style: String,
+    /// Apps window size: "small", "medium" or "large".
+    pub apps_size: String,
     /// Keys we don't know (written by a newer build) survive a save.
     extra: Map<String, Value>,
 }
@@ -169,6 +171,7 @@ impl Default for Config {
             reduce_motion: false,
             language: "auto".into(),
             launchpad_style: "apps".into(),
+            apps_size: "medium".into(),
             extra: Map::new(),
         }
     }
@@ -247,6 +250,11 @@ impl Config {
             if ["apps", "classic"].contains(&l.as_str()) {
                 c.launchpad_style = l;
             }
+        if let Some(s) = v.remove("AppsSize").and_then(|x| x.as_str().map(String::from)) {
+            if ["small", "medium", "large"].contains(&s.as_str()) {
+                c.apps_size = s;
+            }
+        }
         }
         if let Some(Value::Array(r)) = v.remove("Recent") {
             c.recent = r.into_iter().filter(|x| x.get("Key").and_then(|k| k.as_str()).is_some()).collect();
@@ -319,6 +327,7 @@ impl Config {
             "ReduceMotion": self.reduce_motion,
             "Language": self.language,
             "LaunchpadStyle": self.launchpad_style,
+            "AppsSize": self.apps_size,
         });
         if let Value::Object(f) = fields {
             m.extend(f);
@@ -383,3 +392,4 @@ mod tests {
         assert_eq!(legacy_saved["SecondaryDocks"], Value::Bool(true));
     }
 }
+

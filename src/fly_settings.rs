@@ -41,6 +41,8 @@ pub enum Key {
     /// 0 auto, 1 English, 2 Indonesian, 3 Simplified Chinese
     Language,
     /// 0 the Apps window, 1 the classic full-screen Launchpad
+    /// 0 small, 1 medium, 2 large
+    AppsSize,
     LaunchpadStyle,
     /// 0 auto (December), 1 on, 2 off
     Seasonal,
@@ -64,10 +66,12 @@ const LANGS: [&str; 4] = ["auto", "en", "id", "zh"];
 const LANG_NAMES: [&str; 4] = ["Auto", "English", "Indonesia", "简体中文"];
 const STYLES: [&str; 2] = ["apps", "classic"];
 const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
+const SIZES: [&str; 3] = ["small", "medium", "large"];
+const SIZE_NAMES: [&str; 3] = ["Small", "Medium", "Large"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
 const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 3] = [Key::Language, Key::LaunchpadStyle, Key::Seasonal];
+const CHOICES: [Key; 4] = [Key::Language, Key::LaunchpadStyle, Key::AppsSize, Key::Seasonal];
 
 /// Write a change into a config. Returns false if nothing changed.
 pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
@@ -108,6 +112,12 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             let l = STYLES[(v.round() as usize).min(STYLES.len() - 1)];
             let changed = c.launchpad_style != l;
             c.launchpad_style = l.into();
+            return changed;
+        }
+        Key::AppsSize => {
+            let s = SIZES[(v.round() as usize).min(SIZES.len() - 1)];
+            let changed = c.apps_size != s;
+            c.apps_size = s.into();
             return changed;
         }
         Key::Seasonal => {
@@ -249,6 +259,7 @@ fn general_rows() -> Vec<Row> {
     vec![
         Row::Choice(Key::Language, "Language", &LANG_NAMES),
         Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES),
+        Row::Choice(Key::AppsSize, "Apps window size", &SIZE_NAMES),
         Row::Choice(Key::Seasonal, "Christmas theme", &SEASON_NAMES),
         Row::Switch(Key::Snow, "Snow in the menu bar"),
     ]
@@ -413,6 +424,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::HideSpeed => c.hide_speed,
         Key::Language => LANGS.iter().position(|l| *l == c.language).unwrap_or(0) as f64,
         Key::LaunchpadStyle => STYLES.iter().position(|l| *l == c.launchpad_style).unwrap_or(0) as f64,
+        Key::AppsSize => SIZES.iter().position(|s| *s == c.apps_size).unwrap_or(1) as f64,
         Key::Seasonal => SEASONS.iter().position(|l| *l == c.seasonal).unwrap_or(0) as f64,
         Key::Snow => b(c.snow),
         Key::AutoHide => b(c.auto_hide),
@@ -444,11 +456,11 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 29] = [
+const ALL: [Key; 30] = [
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::WinSpotlight, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
-    Key::Language, Key::LaunchpadStyle, Key::Seasonal, Key::Snow,
+    Key::Language, Key::LaunchpadStyle, Key::AppsSize, Key::Seasonal, Key::Snow,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -699,3 +711,4 @@ mod tests {
         crate::i18n::set("en");
     }
 }
+

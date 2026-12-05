@@ -335,7 +335,7 @@ if !on && self.dock.config().hide_taskbar {
         if c.launchpad_style == "classic" {
             Box::new(launchpad::Launchpad::new(!c.reduce_motion))
         } else {
-            Box::new(apps::Apps::new(!c.reduce_motion))
+            Box::new(apps::Apps::new(!c.reduce_motion, &c.apps_size))
         }
     }
 
@@ -996,3 +996,4 @@ fn main() {
         let _ = TerminateProcess(GetCurrentProcess(), 0);
     }
 }
+

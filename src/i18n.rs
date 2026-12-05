@@ -361,6 +361,10 @@ fn id(s: &str) -> Option<&'static str> {
         "Other" => "Lainnya",
         "All apps" => "Semua app",
         "Apps window" => "Jendela Apps",
+        "Apps window size" => "Ukuran jendela Apps",
+        "Small" => "Kecil",
+        "Medium" => "Sedang",
+        "Large" => "Besar",
         "Full screen" => "Layar penuh",
         // settings
         "MacDock Settings" => "Pengaturan MacDock",
@@ -578,6 +582,8 @@ fn zh(s: &str) -> Option<&'static str> {
         "Other" => "其他",
         "All apps" => "所有应用",
         "Apps window" => "应用窗口",
+        "Apps window size" => "应用窗口大小",
+        "Medium" => "中",
         "Full screen" => "全屏幕",
         // settings
         "MacDock Settings" => "MacDock 设置",
