@@ -2,7 +2,7 @@
 
 # MacDock
 
-**A macOS-style dock and menu bar for Windows 11.**
+**A macOS-style dock and menu bar for Windows 10 and 11.**
 Written from scratch in Rust on plain Win32. No Windhawk, no Explorer patching.
 
 <img src="docs/film.webp" alt="MacDock running on Windows 11: the dock magnifies under the pointer, a window minimizes into its icon with the genie effect, then the battery and Control Center flyouts open from the menu bar" width="100%">
@@ -11,7 +11,7 @@ Written from scratch in Rust on plain Win32. No Windhawk, no Explorer patching.
 
 <br>
 
-![Windows 11](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
 ![Rust](https://img.shields.io/badge/Rust-stable-CE422B?logo=rust&logoColor=white)
 ![Win32](https://img.shields.io/badge/UI-Win32%20%2B%20tiny--skia-6E4FB8)
 ![License: MIT](https://img.shields.io/badge/license-MIT-34C759)
@@ -41,8 +41,8 @@ Same laptop, same wallpaper, a minute apart.
 | --- | --- |
 | **Apps window** | macOS 26's replacement for Launchpad: a Liquid Glass window with a search field that has the typing at once, category chips, recent apps and every installed app. The Apps icon in the dock or the menu bar opens it; the full-screen Launchpad is still there in Settings |
 | **Spotlight** | The menu bar's magnifier or **Alt+Space**: a glass capsule that grows into results as you type, apps first, then a web search |
-| **Settings window** | A floating Mac-style window with traffic lights for every option, animation speeds included, in English or Indonesian |
-| **Liquid Glass dock** | The plate shows the real windows behind it (live capture), bent at the rim like macOS 26, not a blurred wallpaper copy |
+| **Settings window** | A floating Mac-style window with traffic lights for every option, animation speeds included, in English, Indonesian or Simplified Chinese |
+| **Liquid Glass dock** | The plate shows the real windows behind it (live capture on Windows 11; Windows 10 frosts the wallpaper instead), bent at the rim like macOS 26, not a blurred wallpaper copy |
 | **Alt+Tab like Cmd+Tab** | One icon per app, most recent first, on a dark frosted panel. A quick tap flips to the previous app without the panel |
 | **Drop files, widgets, recents** | Files dropped on an app icon open in it, on the Trash they are recycled; desktop widgets; the last 3 apps and a Downloads stack by the Trash |
 
@@ -157,11 +157,11 @@ notification-area icons (Discord, Steam, …).
 
 ## Install
 
-**Download:** grab `macdock.exe` from the [latest release](https://github.com/GodrezJr2/MacDock/releases/latest)
-and run it. Windows 11 only, nothing else to install. Each release is built by GitHub Actions from its tag;
+**Download:** grab `macdock.exe` from the [latest release](https://github.com/zddgit/MacDock/releases/latest)
+and run it. Windows 10 or 11, nothing else to install. Each release is built by GitHub Actions from its tag;
 what changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-**Build from source:** you need Windows 11 and Rust. Follow these steps in order:
+**Build from source:** you need Windows 10 or 11 and Rust. Follow these steps in order:
 
 1. Install Rust from [rustup.rs](https://rustup.rs) (run `rustup-init.exe`, accept the defaults).
 2. Switch to the GNU toolchain, so you don't need Visual Studio Build Tools:
@@ -170,7 +170,7 @@ what changed in each version is in [CHANGELOG.md](CHANGELOG.md).
    ```
 3. Open a new terminal, then build and run:
    ```powershell
-   git clone https://github.com/GodrezJr2/MacDock.git
+   git clone https://github.com/zddgit/MacDock.git
    cd MacDock
    cargo build --release
    .\target\release\macdock.exe
@@ -228,7 +228,8 @@ Windows ignores window regions for layered windows, so accent blur behind a roun
 black or grey square. MacDock draws the glass itself: the windows under the plate are captured live with
 Windows Graphics Capture (one capture per window, wallpaper where there is none), and the plate shows them
 nearly sharp, bent inward near the rim like a lens, with a light edge on top. Captures repaint at most 30 times
-a second, so a video playing behind the dock costs about 0.1 s of CPU per second.
+a second, so a video playing behind the dock costs about 0.1 s of CPU per second. Live capture needs borderless
+capture, so on Windows 10 the plate frosts the wallpaper instead.
 </details>
 
 <details>
@@ -262,8 +263,10 @@ are read off the UI thread, and a sleeping NVIDIA GPU is left asleep instead of 
 
 ## Known limits
 
-- Built and tested on one machine: a Windows 11 laptop at 2560×1600, 125% scale, with an NVIDIA GPU.
-  Other setups may show rough edges; issues are welcome.
+- Built and tested on a Windows 11 laptop (2560×1600, 125% scale, NVIDIA GPU) and on Windows 10 22H2
+  (build 19045). Other setups may show rough edges; issues are welcome.
+- Windows 10 has no borderless capture, so the dock's Liquid Glass frosts the wallpaper instead of showing the
+  windows behind it.
 - The menu bar lives on the primary monitor. Docks appear on secondary monitors when **Docks on secondary monitors** is enabled in Settings; other monitors have no taskbar while MacDock runs.
 - While the `^` tray flyout is open, a WinUI 3 app started at that moment can fail to start, because the
   tray host registers its own `Shell_TrayWnd`. The host only runs while that flyout is open.
