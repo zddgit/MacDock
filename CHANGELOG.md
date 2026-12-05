@@ -4,6 +4,17 @@ All notable changes to MacDock are listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 Each release on GitHub uses its section from this file as its notes.
 
+## [Unreleased]
+
+### Fixed
+- The dock disappeared whenever a borderless window merely filled the screen (a maximized Electron/Tauri app,
+  for example): with the taskbar hidden, the old test could not tell that apart from a fullscreen app. The dock,
+  menu bar and widgets now ask the shell (`SHQueryUserNotificationState`) whether something is really full
+  screen, so only games, F11 video and presentations hide them.
+- With every window minimized or in the tray, the auto-hiding dock stayed down until the pointer touched the
+  bottom edge. When the desktop is in front the dock now slides out and stays, and auto-hide resumes as soon as
+  a window comes back.
+
 ## [0.6.3] - 2026-12-05
 
 ### Fixed

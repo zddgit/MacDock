@@ -432,6 +432,9 @@ pub struct Dock {
     drag_x: f64,
     // the last foreground window that isn't ours
     pub last_app: HWND,
+    /// nothing but the desktop is in front: auto-hide keeps the dock on screen, since there is nothing for it
+    /// to cover and a hidden dock would have to be called back by hand
+    desktop_front: bool,
     // badges
     seen: Option<badges::Seen>,
     /// icon size / magnification / tiles changed while a slider was dragged: cut the icons again on release
@@ -479,6 +482,7 @@ impl Dock {
             hide: 0.0, peek_until: now, last_near: now,
             pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
+            desktop_front: false,
             seen: None, toasts: Vec::new(), toast_job: None, look_pending: false, fan_hover: None, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0),
         }
     }
@@ -516,6 +520,13 @@ impl Dock {
         self.unreserve();
         unsafe {
             let _ = DeregisterShellHookWindow(self.hwnd);
+        }
+    }
+
+    pub fn set_desktop_front(&mut self, on: bool) {
+        if self.desktop_front != on {
+            self.desktop_front = on;
+            self.wake();
         }
     }
 
@@ -1734,7 +1745,7 @@ impl Dock {
         }
 
         let kh = self.cfg.ease(dt, 13.0, self.cfg.hide_speed);
-        if self.cfg.auto_hide {
+        if self.cfg.auto_hide && !self.desktop_front {
             if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || crate::fan::is_open() {
                 self.last_near = now;
             }
@@ -1878,7 +1889,7 @@ impl Dock {
         self.render(plate_top, plate_bottom);
 
         // nothing moving and the pointer is away: stop ticking until something wakes us
-        let hide_target = if self.cfg.auto_hide && now >= self.peek_until && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
+        let hide_target = if self.cfg.auto_hide && !self.desktop_front && now >= self.peek_until && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
         if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
         }

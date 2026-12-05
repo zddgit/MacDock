@@ -213,6 +213,7 @@ impl App {
         let on = full_rect == Some(self.dock.display.rect);
         if on != self.fullscreen {
             self.fullscreen = on;
+            crate::genie::log(&format!("fullscreen {}", if on { "on" } else { "off" }));
             self.dock.set_fullscreen_hidden(on);
             if let Some(g) = self.genie.as_mut() {
                 g.pause(on); // game mode: nothing of ours in the input path
@@ -502,6 +503,9 @@ if !on && self.dock.config().hide_taskbar {
                     }
                     // Explorer's ABN_FULLSCREENAPP is unreliable with its taskbar hidden: ask on every refresh
                     self.update_fullscreen();
+                    let desk = is_desktop(unsafe { GetForegroundWindow() });
+                    self.dock.set_desktop_front(desk);
+                    for d in &mut self.secondary { d.set_desktop_front(desk); }
                     // the Christmas theme turns itself on and off with December
                     snow::set(self.dock.config().snowing());
                 }
@@ -513,7 +517,9 @@ if !on && self.dock.config().hide_taskbar {
                 if let Some(a) = action { return self.act(a, source); }
             }
             Ev::Foreground(h) => {
-                for d in &mut self.secondary { d.on_foreground(HWND(h as *mut _)); }
+                let desk = is_desktop(HWND(h as *mut _));
+                self.dock.set_desktop_front(desk);
+                for d in &mut self.secondary { d.set_desktop_front(desk); d.on_foreground(HWND(h as *mut _)); }
                 self.keep_over_desktop(HWND(h as *mut _));
                 self.dock.on_foreground(HWND(h as *mut _));
                 if let Some(b) = self.bar.as_mut() {
@@ -750,6 +756,15 @@ fn foreground_fullscreen_rect() -> Option<RECT> {
         if GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize {
             return None;
         }
+        // The shell's own notion of "an app is full screen" (what it uses to suppress notifications):
+        // maximized and borderless-maximized windows do not set it, games, F11 video and presentations do.
+        // Without it a frameless window that merely fills the monitor was taken for a fullscreen app and the
+        // dock hid while nothing was full screen.
+        use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+        let Ok(q) = SHQueryUserNotificationState() else { return None };
+        if q != QUNS_BUSY && q != QUNS_RUNNING_D3D_FULL_SCREEN && q != QUNS_PRESENTATION_MODE {
+            return None;
+        }
         let mut r = RECT::default();
         if GetWindowRect(fg, &mut r).is_err() {
             return None;
@@ -839,6 +854,7 @@ fn main() {
         b.start(); // reserve the top strip before the dock measures the work area
     }
     app.dock.start();
+    app.dock.set_desktop_front(is_desktop(unsafe { GetForegroundWindow() }));
     app.reconcile_displays();
     if want_widgets {
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
