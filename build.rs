@@ -11,8 +11,8 @@ use std::{env, fs, path::PathBuf};
 
 const PRODUCT: &str = "MacDock";
 const DESCRIPTION: &str = "MacDock - macOS-style dock and menu bar for Windows";
-const COMPANY: &str = "Jayson Christopher Lim";
-const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
+const COMPANY: &str = "MacDock contributors";
+const COPYRIGHT: &str = "Copyright (c) 2026 MacDock contributors. MIT License.";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -91,7 +91,7 @@ fn version_info(version: &str) -> Vec<u8> {
             string("OriginalFilename", "macdock.exe"),
             string("ProductName", PRODUCT),
             string("ProductVersion", version),
-            string("Comments", "https://github.com/GodrezJr2/MacDock"),
+            string("Comments", "https://github.com/zddgit/MacDock"),
         ],
     );
     let strings = node("StringFileInfo", &[], 0, true, &[table]);

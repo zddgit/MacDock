@@ -6,6 +6,14 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-05
+
+### Changed
+- The executable's Windows identity now names **MacDock contributors** and points at this repository, instead of
+  the upstream author's name and repository. The MIT copyright notice in `LICENSE` is unchanged.
+- Release assets now include a versioned `macdock-<version>.exe` next to the updater's fixed `macdock.exe`,
+  each with its own `.sha256`.
+
 ## [0.6.4] - 2026-12-05
 
 ### Fixed
@@ -360,7 +368,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.6.4...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/zddgit/MacDock/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/zddgit/MacDock/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/zddgit/MacDock/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/GodrezJr2/MacDock/compare/v0.6.1...v0.6.2
