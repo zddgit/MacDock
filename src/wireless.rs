@@ -41,7 +41,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Segoe Fluent Icons glyph
+    /// Segoe icon glyph
     fn glyph(self) -> char {
         match self {
             Kind::Mouse => '\u{E962}',
@@ -826,7 +826,7 @@ fn arc(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, from: f32, to: f32, width: f32
 }
 
 fn glyph(pm: &mut Pixmap, g: char, px: f32, c: Rgb, a: u8, cx: f32, cy: f32) {
-    let f = Font { face: gfx::ICONS, px: px.round().max(1.0) as i32, weight: 400 };
+    let f = Font { face: gfx::icon_face(), px: px.round().max(1.0) as i32, weight: 400 };
     let Some(t) = gfx::text_ex(&g.to_string(), f, c) else { return };
     let p = PixmapPaint { opacity: a as f32 / 255.0, ..Default::default() };
     let (x, y) = (cx - t.width() as f32 / 2.0, cy - t.height() as f32 / 2.0);

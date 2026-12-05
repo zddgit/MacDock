@@ -309,7 +309,7 @@ impl Ui<'_> {
     }
 
     fn font(&self, size: f32, weight: i32, icons: bool) -> Font {
-        Font { face: if icons { gfx::ICONS } else { gfx::UI }, px: (size * self.fs).round() as i32, weight }
+        Font { face: if icons { gfx::icon_face() } else { gfx::UI }, px: (size * self.fs).round() as i32, weight }
     }
 
     pub fn text_w(&self, s: &str, size: f32, weight: i32) -> f32 {
@@ -335,7 +335,7 @@ impl Ui<'_> {
         self.text(x, cy - h / 2.0, s, size, weight, c, max_w)
     }
 
-    /// A Segoe Fluent Icons glyph centred on (cx, cy).
+    /// A Segoe icon glyph centred on (cx, cy).
     pub fn glyph(&mut self, cx: f32, cy: f32, g: char, size: f32, c: (u8, u8, u8, u8)) {
         let f = self.font(size, 400, true);
         let s = g.to_string();

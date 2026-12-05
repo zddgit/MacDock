@@ -15,6 +15,7 @@ Each release on GitHub uses its section from this file as its notes.
   them: the menu bar re-registered as an AppBar on every `ABN_POSCHANGED`, the genie's low-level mouse hook
   left a handle pair behind on every mouse event, and Windows 10 built the live-glass capture path it cannot
   use. See `docs/2026-12-04-handle-leak.md`.
+- Windows 10: icons vanished where Segoe Fluent Icons is not installed; they now fall back to Segoe MDL2 Assets.
 
 ## [0.6.2] - 2026-12-03
 

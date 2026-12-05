@@ -1001,7 +1001,7 @@ impl MenuBar {
     }
 
     fn glyph_font(&self, px: f64) -> Font {
-        Font { face: gfx::ICONS, px: (px * self.dpi).round() as i32, weight: 400 }
+        Font { face: gfx::icon_face(), px: (px * self.dpi).round() as i32, weight: 400 }
     }
 
     fn text_w(&self, s: &str, f: Font) -> f64 {

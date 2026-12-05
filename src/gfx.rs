@@ -349,7 +349,17 @@ pub struct Font {
 }
 
 pub const UI: &str = "Segoe UI Variable Text";
-pub const ICONS: &str = "Segoe Fluent Icons";
+const ICONS: &str = "Segoe Fluent Icons";
+const ICONS_FALLBACK: &str = "Segoe MDL2 Assets";
+
+/// Segoe Fluent Icons on Windows 11, with the Windows 10 icon font as a fallback.
+pub fn icon_face() -> &'static str {
+    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        let sample = text_gdi("\u{E721}", Font { face: ICONS, px: 16, weight: 400 }, (255, 255, 255));
+        if sample.as_ref().is_some_and(|p| p.data().chunks_exact(4).any(|p| p[3] > 0)) { ICONS } else { ICONS_FALLBACK }
+    })
+}
 
 /// White text as a premultiplied mask (Segoe UI Variable, grayscale antialiasing), `px` tall.
 pub fn text(s: &str, px: i32) -> Option<Pixmap> {
@@ -877,6 +887,15 @@ mod tests {
     fn wallpaper_loads_here() {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
         assert!(super::wallpaper(64, 36).is_some());
+    }
+
+    #[test]
+    fn icon_font_renders_private_use_glyphs() {
+        let f = super::Font { face: super::icon_face(), px: 24, weight: 400 };
+        for g in ['\u{E70E}', '\u{E721}', '\u{F0E2}', '\u{E839}'] {
+            let p = super::text_ex(&g.to_string(), f, (255, 255, 255)).expect("icon text");
+            assert!(p.data().chunks_exact(4).any(|p| p[3] > 0), "missing glyph {:04X} in {}", g as u32, f.face);
+        }
     }
 
     /// A snapshot written to disk must come back with the same pixels (it used to come back striped).
