@@ -4,13 +4,21 @@ All notable changes to MacDock are listed here, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow [Semantic Versioning](https://semver.org/).
 Each release on GitHub uses its section from this file as its notes.
 
-## [Unreleased]
+## [0.6.3] - 2026-12-05
 
 ### Fixed
-- Minimizing from a window's title bar flashed: the window vanished a frame before the genie appeared. The
-  handle-leak fix had removed the watch on the minimize button together with the mouse hook that leaked; it is
-  back on raw input (`RIDEV_INPUTSINK`), so the snapshot is on screen before the window goes, still without the
-  handle leak.
+- Minimizing from a window's title bar flashed, and only sometimes: the window vanished a frame or two before
+  the genie appeared, depending on how fast the app minimized. The snapshot is now on screen before the click
+  can take the window away: while the pointer rests on the minimize button — a real `HTMINBUTTON`, a button
+  position learned from the first minimize, or the standard caption cell — the picture is drawn and, after a
+  short rest, shown. Buttons that apps draw themselves (Chromium, Tauri, Explorer's caption) are learned from
+  the first minimize and remembered per app in `genie-cells.txt`; elevated apps such as Clash Verge, where UIPI
+  hides raw mouse input, are covered by polling the physical button. A cover is never made from a window that
+  has not painted yet (a freshly reopened ZCode used to look blank), it is dropped the moment its window is
+  dragged, hidden or closed, and a 450 ms hold keeps it through a slow minimize (Explorer takes ~150 ms).
+- Clicking the volume, network or battery icon in the tray panel did nothing: those icons belong to Explorer
+  itself and carry no callback message to forward to. The volume icon now opens the Control Center (its Sound
+  slider), the network icon the Wi-Fi panel and the battery icon the battery panel.
 - While MacDock ran, kernel `Section` and `ALPC Port` handles kept piling up and free space on C: fell with
   them: the menu bar re-registered as an AppBar on every `ABN_POSCHANGED`, the genie's low-level mouse hook
   left a handle pair behind on every mouse event, and Windows 10 built the live-glass capture path it cannot
@@ -325,6 +333,7 @@ attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-F
 AI usage flyouts) for Windows 11, written in Rust.
 
 [Unreleased]: https://github.com/GodrezJr2/MacDock/compare/v0.6.2...HEAD
+[0.6.3]: https://github.com/zddgit/MacDock/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/GodrezJr2/MacDock/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/GodrezJr2/MacDock/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/GodrezJr2/MacDock/compare/v0.5.4...v0.6.0
