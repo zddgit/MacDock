@@ -239,7 +239,7 @@ impl Config {
         f("AutoHideDelay", &mut c.hide_delay_ms, HIDE_DELAY_MS.0, HIDE_DELAY_MS.1);
         f("AutoHideSpeed", &mut c.hide_speed, SPEED.0, SPEED.1);
         if let Some(l) = v.remove("Language").and_then(|x| x.as_str().map(String::from)) {
-            if ["auto", "en", "id"].contains(&l.as_str()) {
+            if ["auto", "en", "id", "zh"].contains(&l.as_str()) {
                 c.language = l;
             }
         }

@@ -44,9 +44,12 @@ fn motion() -> bool {
 
 /// The blurred, dimmed wallpaper behind full-screen panels, kept for the next open (screen px).
 static BACKDROP: std::sync::Mutex<Option<std::sync::Arc<Pixmap>>> = std::sync::Mutex::new(None);
+/// bumped whenever the wallpaper changes, so a render that started before the change is not cached over the new one
+static BACKDROP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The wallpaper changed: build the full-screen backdrop again next time it is needed.
 pub fn forget_backdrop() {
+    BACKDROP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *BACKDROP.lock().unwrap() = None;
 }
 
@@ -63,10 +66,12 @@ pub fn warm_backdrop() {
 
 /// The wallpaper at `w` x `h`, heavily blurred and dimmed like the macOS Launchpad background.
 fn stage_backdrop(w: u32, h: u32) -> std::sync::Arc<Pixmap> {
-    let mut cache = BACKDROP.lock().unwrap();
-    if let Some(b) = cache.as_ref().filter(|b| b.width() == w && b.height() == h) {
-        return b.clone();
+    if let Ok(cache) = BACKDROP.lock() {
+        if let Some(b) = cache.as_ref().filter(|b| b.width() == w && b.height() == h) {
+            return b.clone();
+        }
     }
+    let gen = BACKDROP_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let mut pm = Pixmap::new(w, h).unwrap();
     pm.fill(Color::from_rgba8(0x1E, 0x22, 0x30, 0xFF));
     // blur a small copy and stretch it: smooth, and cheap enough to do on open
@@ -84,7 +89,15 @@ fn stage_backdrop(w: u32, h: u32) -> std::sync::Arc<Pixmap> {
     veil.set_color(Color::from_rgba8(0, 0, 0, 0x5A));
     pm.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &veil, Transform::identity(), None);
     let b = std::sync::Arc::new(pm);
-    *cache = Some(b.clone());
+    // A wallpaper change while this was rendering wins: do not put the old background back in the cache.
+    if BACKDROP_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+        if let Ok(mut cache) = BACKDROP.lock() {
+            if let Some(cur) = cache.as_ref().filter(|b| b.width() == w && b.height() == h) {
+                return cur.clone();
+            }
+            *cache = Some(b.clone());
+        }
+    }
     b
 }
 
@@ -611,6 +624,8 @@ pub struct Flyout {
     pub stay_open: bool,
     /// a window panel: stays open, can be dragged, minimized and zoomed to fill the screen
     window: bool,
+    /// the window was put away with the yellow light; `raise` brings it back
+    minimized: bool,
     /// where the user dragged the window to (screen px of its top-left), if anywhere
     moved: Option<(i32, i32)>,
     /// filling the screen (the green light)
@@ -635,7 +650,7 @@ impl Flyout {
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, glass: None, under: None, glass_h: 0.0, tracking: false, stay_open: window, window, moved: None,
+            press: None, spots: Vec::new(), surface: None, stage_pm: None, glass: None, under: None, glass_h: 0.0, tracking: false, stay_open: window, window, minimized: false, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -659,7 +674,7 @@ impl Flyout {
         self.content.closing();
         self.anim_timer = false;
         unsafe {
-            if !motion() || IsIconic(self.hwnd).as_bool() {
+            if self.minimized || !motion() || IsIconic(self.hwnd).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
                 return;
             }
@@ -689,9 +704,12 @@ impl Flyout {
 
     /// Bring a minimized window panel back and to the front.
     pub fn raise(&mut self) {
+        self.minimized = false;
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
             }
             let _ = SetForegroundWindow(self.hwnd);
         }
@@ -818,10 +836,21 @@ impl Flyout {
         }
         match cmd {
             Cmd::None => {}
-            Cmd::Minimize => unsafe {
+            Cmd::Minimize => {
+            self.minimized = true;
+            self.anim_timer = false;
+            unsafe {
                 self.set_full(false);
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
+                // A layered popup has no taskbar button here (MacDock hides the taskbar), and the next
+                // UpdateLayeredWindow would put a minimized window back on screen. Hide it outright; the
+                // Settings menu item raises it again (and keeps its scroll/state).
+                if !IsIconic(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            return None;
+        }
             Cmd::Zoom => {
                 let on = !self.full;
                 self.set_full(on);
@@ -833,6 +862,9 @@ impl Flyout {
     }
 
     pub fn render(&mut self) {
+        if self.minimized {
+            return;
+        }
         let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         self.stage = self.content.stage(sw as f32 / self.dpi, sh as f32 / self.dpi);
         if self.stage {
@@ -859,7 +891,7 @@ impl Flyout {
     /// One animation frame, from the main loop (called once per refresh). At most every 10 ms: every refresh at
     /// 60 Hz, every other one at 144-165 Hz, still in step with the screen but half the drawing.
     pub fn anim_tick(&mut self) {
-        if self.last_anim.elapsed() < std::time::Duration::from_millis(10) {
+        if self.minimized || self.last_anim.elapsed() < std::time::Duration::from_millis(10) {
             return;
         }
         self.last_anim = std::time::Instant::now();

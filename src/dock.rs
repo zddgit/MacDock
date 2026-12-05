@@ -46,7 +46,6 @@ const TIMER_WALLPAPER_SETTLE: usize = 8;
 const TIMER_SNOW: usize = 9;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 30.0;
-const ABN_POSCHANGED: usize = 1;
 const ABN_FULLSCREENAPP: usize = 2;
 const HSHELL_FLASH: usize = 0x8006;
 const SPI_SETDESKWALLPAPER: usize = 0x14;
@@ -2412,11 +2411,10 @@ impl Dock {
                 }
                 self.apply_display();
             }
-            DockEv::AppBar(ABN_POSCHANGED, _) => {
-                if !self.cfg.auto_hide {
-                    self.reserve();
-                }
-            }
+            // ABN_POSCHANGED fires whenever the work area changes, and the taskbar's auto-hide sends it endlessly.
+            // The dock's strip is fixed: re-reserving here only re-ran ABM_QUERYPOS, which leaks a Section
+            // handle on Windows 10 (see docs/2026-12-04-handle-leak.md) and blocks on Explorer. Display/DPI
+            // changes and explicit relayouts still call reserve().
             DockEv::AppBar(ABN_FULLSCREENAPP, _) => return Some(Act::Fullscreen),
             DockEv::AppBar(..) => {}
         }

@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint, Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke,
@@ -376,13 +376,27 @@ impl Fan {
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
         let wins: Vec<(isize, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
-        let pics: Vec<Option<Pixmap>> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = wins.iter().map(|(h, _)| {
-                let h = *h;
-                sc.spawn(move || crate::genie::window_picture(HWND(h as *mut _)))
-            }).collect();
-            jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
-        });
+        // PrintWindow/disk decode per card. Collect what is ready in 250 ms: a busy window must not keep this
+        // wndproc (and the fan overlay) stuck, since WM_FAN_HIDE is dispatched on the same thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, (h, _)) in wins.iter().enumerate() {
+            let tx = tx.clone();
+            let h = *h;
+            let _ = std::thread::Builder::new().name("fan-grab".into()).spawn(move || {
+                let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+                let _ = tx.send((i, crate::genie::window_picture(HWND(h as *mut _))));
+            });
+        }
+        drop(tx);
+        let mut pics: Vec<Option<Pixmap>> = (0..wins.len()).map(|_| None).collect();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+            match rx.recv_timeout(left) {
+                Ok((i, pic)) => pics[i] = pic,
+                Err(_) => break,
+            }
+        }
         log_cards(&wins, &pics);
         let ang = angles(wins.len());
         self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, title), pic), angle)| {
@@ -611,6 +625,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// Start the fan's thread: its window and a message loop.
 pub fn start() {
     let _ = std::thread::Builder::new().name("fan".into()).spawn(|| unsafe {
+        // window_picture decodes saved snapshots with WIC on this thread when a window is minimized
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         let hinst = GetModuleHandleW(None).unwrap();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),

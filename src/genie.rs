@@ -36,6 +36,8 @@ const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
 const TIMER_HOVER: usize = 4;
 const WM_CAPTURED: u32 = WM_APP + 5;
+/// a restore's persisted snapshots finished loading on a worker
+const WM_RESTORE_READY: u32 = WM_APP + 9;
 const HTMINBUTTON: isize = 8;
 
 pub enum GenieEv {
@@ -45,6 +47,7 @@ pub enum GenieEv {
     Up,
     Hover(i32, i32),
     Display,
+    RestoreReady(u64),
 }
 
 // ------------------------------------------------------------------ window actions
@@ -475,6 +478,11 @@ fn virtual_screen() -> R {
 /// this is what lets several windows animate at once. None if it fails, the window is wider than SNAP_W, or
 /// it comes back black (some GPU-drawn windows do), so the caller can fall back to the screen.
 fn grab_window(h: HWND, r: RECT) -> Option<Pixmap> {
+    // PrintWindow talks to the window's thread and has no timeout: a hung app would block this worker (and
+    // whoever joins it) forever. Skip it and let the caller fall back to the last cached snapshot.
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(h).as_bool() } {
+        return None;
+    }
     unsafe {
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr).ok()?;
@@ -535,20 +543,32 @@ pub fn window_picture(h: HWND) -> Option<Pixmap> {
 }
 
 /// grab_window for several windows at once, one thread each (~12-22 ms apiece). Those that fail are left out.
+/// PrintWindow has no timeout, so a busy/hung window must not keep the caller (the UI thread) waiting: collect
+/// what arrives within 200 ms and let late threads finish into a closed channel.
 fn grab_windows(hs: &[isize]) -> Vec<(isize, Pixmap, R)> {
-    std::thread::scope(|s| {
-        let jobs: Vec<_> = hs
-            .iter()
-            .map(|&k| {
-                s.spawn(move || {
-                    let r = window_rect(hwnd_of(k))?;
-                    let img = grab_window(hwnd_of(k), r)?;
-                    Some((k, img, R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }))
-                })
-            })
-            .collect();
-        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
-    })
+    if hs.is_empty() {
+        return Vec::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for &k in hs {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new().name("grab".into()).spawn(move || {
+            let Some(r) = window_rect(hwnd_of(k)) else { return };
+            let Some(img) = grab_window(hwnd_of(k), r) else { return };
+            let _ = tx.send((k, img, R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }));
+        });
+    }
+    drop(tx); // when every worker is done the channel disconnects; a stuck worker leaves its clone alive
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut out = Vec::new();
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        match rx.recv_timeout(left) {
+            Ok(v) => out.push(v),
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 /// `wins` sorted by z-order, front first; any not found among the top-level windows go last.
@@ -575,7 +595,10 @@ fn front_first(wins: &[HWND]) -> Vec<HWND> {
 fn window_rect(h: HWND) -> Option<RECT> {
     let mut r = RECT::default();
     unsafe {
-        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
+        // a hung window can block DwmGetWindowAttribute; its legacy rect is enough for the animation frame
+        if windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(h).as_bool() {
+            GetWindowRect(h, &mut r).ok()?;
+        } else if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32).is_err() {
             GetWindowRect(h, &mut r).ok()?;
         }
     }
@@ -834,6 +857,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => push(Ev::Genie(GenieEv::Timer(w.0))),
         WM_CAPTURED => push(Ev::Genie(GenieEv::Captured)),
+        WM_RESTORE_READY => push(Ev::Genie(GenieEv::RestoreReady(w.0 as u64))),
         WM_RAW_DOWN => push(Ev::Genie(GenieEv::Down(w.0 as u32 as i32, l.0 as i32))),
         WM_RAW_UP => push(Ev::Genie(GenieEv::Up)),
         WM_RAW_MOVE => push(Ev::Genie(GenieEv::Hover(w.0 as u32 as i32, l.0 as i32))),
@@ -900,12 +924,27 @@ struct Stats {
     present: f64,
 }
 
+/// A restore waiting for its persisted snapshots to be read and decoded off the UI thread.
+struct RestoreJob {
+    id: u64,
+    front: isize,
+    order: Vec<isize>,
+    icon: R,
+    then: Then,
+    /// snapshots already in memory when the click came
+    have: Vec<(isize, Snap)>,
+    /// the worker fills this and posts WM_RESTORE_READY with `id`
+    slot: Arc<Mutex<Option<Vec<(isize, Snap)>>>>,
+}
+
 pub struct Genie {
     hwnd: HWND,
     snaps: HashMap<isize, Snap>,
     capture: Option<(isize, R, Arc<Mutex<Option<Pixmap>>>)>,
     pending: Vec<(Instant, isize)>,
     anim: Option<Anim>,
+    restore_job: Option<RestoreJob>,
+    restore_seq: u64,
     armed: Option<(isize, Arc<Pixmap>, R, Instant)>, // snapshot drawn into the hidden overlay, and when
     /// when the pointer was last checked for resting on a minimize button, and where it rested meanwhile
     hover_at: Option<Instant>,
@@ -932,7 +971,7 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
-            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, armed: None, hover_at: None, hover_wait: None, surface: None,
+            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, restore_job: None, restore_seq: 0, armed: None, hover_at: None, hover_wait: None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, original_min_animate: None, paused: false, stores: 0,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(),
         }
@@ -1095,8 +1134,9 @@ impl Genie {
         });
     }
 
-    /// Snapshot of a minimized window from disk (the hwnd may have been reused: the pid must still match).
-    fn load_persisted(&self, h: HWND) -> Option<Snap> {
+/// Snapshot of a minimized window from disk (the hwnd may have been reused: the pid must still match).
+/// Runs on the snapshot-load worker: directory scan + WIC decode must not block the frame loop.
+fn load_persisted(h: HWND) -> Option<Snap> {
         let hv = h.0 as isize;
         for f in snap_files(hv) {
             let name = f.file_stem()?.to_string_lossy().into_owned();
@@ -1606,27 +1646,104 @@ impl Genie {
         self.stack_batch.clear();
         let front = *order.last().unwrap();
         let then = Then::Restore(front, order.iter().rev().copied().collect());
+        let keys: Vec<isize> = order.iter().map(|w| w.0 as isize).collect();
+
+        // a previous restore still loading: give its memory snapshots back; its late result is ignored by id
+        if let Some(old) = self.restore_job.take() {
+            for (k, s) in old.have {
+                self.snaps.entry(k).or_insert(s);
+            }
+        }
+
+        let mut have = Vec::new();
+        let mut missing = Vec::new();
+        for &key in &keys {
+            match self.snaps.remove(&key) {
+                Some(s) => {
+                    forget(key);
+                    have.push((key, s));
+                }
+                None => missing.push(key),
+            }
+        }
+        let id = self.restore_seq;
+        self.restore_seq += 1;
+        let slot = Arc::new(Mutex::new(None));
+        let job = RestoreJob { id, front: front.0 as isize, order: keys, icon, then, have, slot: slot.clone() };
+        if missing.is_empty() {
+            self.finish_restore(job, Vec::new());
+            return;
+        }
+        // The directory scan and PNG decode happen on this worker: restoring several windows after a restart
+        // used to decode them all on the frame loop, freezing the dock for as long as the disk took.
+        let out = slot;
+        let ov = self.hwnd.0 as isize;
+        let spawned = std::thread::Builder::new().name("snap-load".into()).spawn(move || {
+            let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+            let mut got = Vec::new();
+            for k in missing {
+                if let Some(s) = Genie::load_persisted(hwnd_of(k)) {
+                    got.push((k, s));
+                }
+                forget(k);
+            }
+            if let Ok(mut g) = out.lock() {
+                *g = Some(got);
+            }
+            unsafe {
+                let _ = PostMessageW(hwnd_of(ov), WM_RESTORE_READY, WPARAM(id as usize), LPARAM(0));
+            }
+        });
+        self.restore_job = Some(job);
+        if spawned.is_err() {
+            // no worker to post the message (thread creation failed): load here, as the old path did
+            let job = self.restore_job.take().unwrap();
+            let have: std::collections::HashSet<isize> = job.have.iter().map(|(k, _)| *k).collect();
+            let mut got = Vec::new();
+            for &k in &job.order {
+                if !have.contains(&k) {
+                    if let Some(s) = Genie::load_persisted(hwnd_of(k)) {
+                        got.push((k, s));
+                    }
+                    forget(k);
+                }
+            }
+            self.finish_restore(job, got);
+        }
+    }
+
+    /// Snapshots are in: build the items and play. Runs on the UI thread.
+    fn finish_restore(&mut self, job: RestoreJob, loaded: Vec<(isize, Snap)>) {
+        let mut got: HashMap<isize, Snap> = job.have.into_iter().collect();
+        for (k, s) in loaded {
+            got.insert(k, s);
+        }
         let mut items = Vec::new();
-        for w in order {
-            let key = w.0 as isize;
-            let snap = match self.snaps.remove(&key) {
-                Some(s) => Some(s),
-                None => self.load_persisted(w),
-            };
-            forget(key);
-            match snap {
-                Some(s) => items.push(Item { h: key, img: s.img, win: s.rect, delay: 0.0 }),
-                None => log(&format!("restore without snapshot: {}", describe(w))),
+        for k in &job.order {
+            match got.remove(k) {
+                Some(s) => items.push(Item { h: *k, img: s.img, win: s.rect, delay: 0.0 }),
+                None => log(&format!("restore without snapshot: {}", describe(hwnd_of(*k)))),
             }
         }
         if items.is_empty() {
-            then.run();
+            job.then.run();
             return;
         }
-        if !self.play_set(items, icon, true, Then::Nothing, then.clone(), false) {
-            log(&format!("restore skipped, overlay busy: {}", describe(front)));
-            then.run();
+        if !self.play_set(items, job.icon, true, Then::Nothing, job.then.clone(), false) {
+            log(&format!("restore skipped, overlay busy: {}", describe(hwnd_of(job.front))));
+            job.then.run();
         }
+    }
+
+    fn restore_ready(&mut self, id: u64) {
+        let Some(job) = self.restore_job.take() else { return };
+        if job.id != id {
+            // a late worker for a restore a newer click superseded
+            self.restore_job = Some(job);
+            return;
+        }
+        let loaded = job.slot.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
+        self.finish_restore(job, loaded);
     }
 
     pub fn on_foreground_or_moved(&mut self, h: HWND) {
@@ -1677,6 +1794,7 @@ impl Genie {
             }
             GenieEv::Timer(_) => {}
             GenieEv::Captured => self.captured(),
+            GenieEv::RestoreReady(id) => self.restore_ready(id),
             GenieEv::Down(x, y) => self.maybe_arm(x, y),
             GenieEv::Hover(x, y) => self.hover(x, y),
             GenieEv::Up => unsafe {

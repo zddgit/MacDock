@@ -42,6 +42,28 @@ pub fn take_install() -> Option<Outcome> {
     Some(r)
 }
 
+/// The menu's "Check for Updates" runs on a worker: a WinHTTP request with 10 s timeouts has no place on the
+/// frame loop. The outcome waits here until the menu bar takes it (and posts a message to get the UI there).
+type Check = Result<Option<(String, String)>, String>;
+static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHECKED: Mutex<Option<Check>> = Mutex::new(None);
+
+/// false while another check is running (or its result is still waiting for the menu bar)
+pub fn begin_check() -> bool {
+    !CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn finish_check(r: Check) {
+    *CHECKED.lock().unwrap() = Some(r);
+}
+
+/// Clears the "in progress" flag too: the menu bar has the result and a new click may start another check.
+pub fn take_check() -> Option<Check> {
+    let r = CHECKED.lock().unwrap().take()?;
+    CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+    Some(r)
+}
+
 /// "v0.2.10" -> [0, 2, 10]
 fn parse(v: &str) -> Vec<u64> {
     v.trim().trim_start_matches(['v', 'V']).split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect()
@@ -249,6 +271,18 @@ mod tests {
         assert!(!newer("v0.1.2", "0.1.2"));
         assert!(!newer("0.1.1", "0.1.2"));
         assert!(!newer("", "0.1.2"));
+    }
+
+    /// The menu bar takes the worker's answer exactly once, and may start a new check afterwards.
+    #[test]
+    fn check_result_is_taken_once() {
+        assert!(super::begin_check());
+        assert!(!super::begin_check());
+        super::finish_check(Ok(None));
+        assert_eq!(super::take_check(), Some(Ok(None)));
+        assert!(super::begin_check());
+        super::finish_check(Ok(Some(("v1.2.3".into(), "https://example.invalid".into()))));
+        assert_eq!(super::take_check().map(|r| r.ok().flatten().map(|(v, _)| v)), Some(Some("v1.2.3".to_string())));
     }
 
     /// Hits the real GitHub API: cargo test -- --ignored live_check

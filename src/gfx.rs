@@ -218,14 +218,20 @@ pub fn forget_desktop() {
 
 /// The desktop window (the wallpaper and anything drawn on it) as WIC pixels, and where it sits on screen.
 fn desktop_shot() -> Option<(IWICBitmapSource, RECT)> {
-    let mut cache = DESKTOP_SHOT.lock().ok()?;
-    if let Some((t, b, r)) = cache.as_ref() {
-        if t.elapsed() < std::time::Duration::from_secs(2) {
-            return Some((b.0.cast().ok()?, *r));
+    {
+        let cache = DESKTOP_SHOT.lock().ok()?;
+        if let Some((t, b, r)) = cache.as_ref() {
+            if t.elapsed() < std::time::Duration::from_secs(2) {
+                return Some((b.0.cast().ok()?, *r));
+            }
         }
     }
+    // Render outside the lock: PrintWindow can wait on Explorer (or a live-wallpaper host) indefinitely,
+    // and holding DESKTOP_SHOT across it made the warm-backdrop worker block the UI on the Launchpad open.
     let (bmp, r) = render_desktop()?;
-    *cache = Some((std::time::Instant::now(), SendBitmap(bmp.clone()), r));
+    if let Ok(mut cache) = DESKTOP_SHOT.lock() {
+        *cache = Some((std::time::Instant::now(), SendBitmap(bmp.clone()), r));
+    }
     Some((bmp.cast().ok()?, r))
 }
 

@@ -28,7 +28,9 @@ pub struct BatteryFly {
 
 impl BatteryFly {
     pub fn new() -> BatteryFly {
-        let recent = METER.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.recent()));
+        // try_lock: the meter worker holds this across NVML open/battery IOCTLs (~0.6 s or more). Blocking the
+        // UI thread here made the panel wait for a read it does not need; the worker's next sample fills it in.
+        let recent = METER.try_lock().ok().and_then(|m| m.as_ref().and_then(|m| m.recent()));
         BatteryFly { hwnd: 0, sample: recent, slot: Arc::new(Mutex::new(None)), reading: Arc::new(Mutex::new(false)) }
     }
 

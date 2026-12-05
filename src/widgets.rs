@@ -1565,6 +1565,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             return LRESULT(0);
         }
+        // Only a new wallpaper or work area changes the glass. Other WM_SETTINGCHANGE broadcasts (theme,
+        // fonts, an app's own preferences) used to drop the cached glass and rebuild it with a full-screen
+        // PrintWindow + 26 px blur on the UI thread.
+        WM_SETTINGCHANGE if wp.0 != 0x14 /* SPI_SETDESKWALLPAPER */ && wp.0 != 0x2F /* SPI_SETWORKAREA */ => {}
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             if msg == WM_SETTINGCHANGE && wp.0 == 0x14 /* SPI_SETDESKWALLPAPER */ {
                 SetTimer(h, TIMER_WALLPAPER, 3500, None);

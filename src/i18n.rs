@@ -486,6 +486,7 @@ fn zh(s: &str) -> Option<&'static str> {
         "Shut down now?" => "现在关机？",
         "MacDock {} is the latest version." => "MacDock {} 已是最新版本。",
         "Could not check for updates: {}." => "检查更新失败：{}。",
+        "the update check could not start" => "无法启动更新检查",
         // update download errors (shown in the update dialogs)
         "GitHub answered {}" => "GitHub 返回 {}",
         "GitHub answered {} for macdock.exe" => "GitHub 返回 {}（macdock.exe）",

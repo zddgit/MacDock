@@ -284,6 +284,9 @@ pub struct AppWindow {
 #[derive(Default)]
 pub struct Shell {
     procs: HashMap<u32, (Option<String>, Option<String>)>,
+    /// (pid, title, window AUMID, relaunch command) per HWND. SHGetPropertyStoreForWindow is a shell COM
+    /// call; the dock used to make it for every visible window every 700 ms.
+    identities: HashMap<isize, (u32, String, Option<String>, Option<String>)>,
 }
 
 impl Shell {
@@ -316,6 +319,9 @@ impl Shell {
         if self.procs.len() > 400 {
             self.procs.clear();
         }
+        if self.identities.len() > 600 {
+            self.identities.clear();
+        }
         let mut all: Vec<HWND> = Vec::new();
         unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
             (*(l.0 as *mut Vec<HWND>)).push(h);
@@ -324,6 +330,9 @@ impl Shell {
         unsafe {
             let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize));
         }
+        // forget HWNDs that are gone so the cache does not grow across a long session
+        let live: std::collections::HashSet<isize> = all.iter().map(|h| h.0 as isize).collect();
+        self.identities.retain(|k, _| live.contains(k));
         let me = unsafe { GetCurrentProcessId() };
         let mut out = Vec::new();
         let mut cls = [0u16; 256];
@@ -338,8 +347,12 @@ impl Shell {
                 if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
                     continue;
                 }
+                // DwmGetWindowAttribute (and the window's property store) can wait on a thread that is not pumping:
+                // the exact call that froze the dock in the 2026-12-04 hang.log. Treat a hung window as visible
+                // and skip both; the next refresh after it recovers fills in its AUMID.
+                let hung = IsHungAppWindow(h).as_bool();
                 let mut cloaked = 0u32;
-                if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 {
+                if !hung && DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 {
                     continue;
                 }
                 let mut tb = [0u16; 512];
@@ -360,7 +373,20 @@ impl Shell {
                 }
                 let (mut exe, paumid) = self.process_info(pid);
                 let frame = class == "ApplicationFrameWindow";
-                let (waumid, window_relaunch) = window_identity(h);
+                let key = h.0 as isize;
+                let cached = self.identities.get(&key).filter(|(p, t, _, _)| *p == pid && t == &title).cloned();
+                let (waumid, window_relaunch) = if hung {
+                    (None, None)
+                } else {
+                    match cached {
+                        Some((_, _, a, r)) => (a, r),
+                        None => {
+                            let (a, r) = window_identity(h);
+                            self.identities.insert(key, (pid, title.clone(), a.clone(), r.clone()));
+                            (a, r)
+                        }
+                    }
+                };
                 let mut aumid = waumid.clone().or(paumid);
                 if frame {
                     // the real app lives in a child CoreWindow owned by another process
@@ -411,6 +437,21 @@ pub fn friendly_name(exe: Option<&str>, aumid: Option<&str>, fallback: &str) -> 
 // ------------------------------------------------------------------ actions
 
 pub fn launch(target: &str) {
+    // ShellExecuteW resolves associations, may load handler DLLs and can wait on a busy shell (or its own
+    // documented ~30 s stall for an unassociated file). Run it on a worker; the dock/menu stays responsive.
+    let target = target.to_string();
+    let fallback = target.clone();
+    let spawned = std::thread::Builder::new().name("launch".into()).spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        launch_now(&target);
+    });
+    if spawned.is_err() {
+        launch_now(&fallback);
+    }
+}
+
+/// The blocking part of `launch`; only called on the "launch" worker (or if that thread could not start).
+fn launch_now(target: &str) {
     unsafe {
         let open = wide("open");
         if target.len() > 6 && eq_ic(&target[..6], "shell:") {

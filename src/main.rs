@@ -223,9 +223,9 @@ impl App {
             if let Some(b) = self.bar.as_mut() {
                 b.set_hidden(on);
             }
-            if !on {
-                taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
-            }
+if !on && self.dock.config().hide_taskbar {
+                    taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
+                }
         }
     }
 
@@ -692,7 +692,10 @@ fn desktop_raised() -> bool {
         while !h.0.is_null() {
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
             let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            // a hung window can make the DWM query wait for its thread; treat it as uncloaked instead
+            if !unsafe { IsHungAppWindow(h).as_bool() } {
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            }
             if IsWindowVisible(h).as_bool() && cloaked == 0 && shell::window_pid(h) != me {
                 if is_desktop(h) {
                     return true;
@@ -801,11 +804,14 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = windows::Win32::System::Ole::OleInitialize(None); // drag and drop onto the dock
     }
+    let hwnd = dock::create_window();
+    dropfiles::register(hwnd);
+    // Start the watchdog before the expensive start-up work (taskbar hide, icon extraction, wallpaper
+    // captures, D3D): a hang there should land in hang.log too, not only a hang in the frame loop.
+    hang::watch(hwnd);
     if cfg.hide_taskbar {
         taskbar::hide();
     }
-    let hwnd = dock::create_window();
-    dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.ai_usage, cfg.battery_percent));
     if cfg.menu_bar && cfg.ai_usage {
@@ -837,7 +843,6 @@ fn main() {
     if app.dock.config().update_check {
         update::start(); // the menu's "Check for Updates" still works when this is off
     }
-    hang::watch(hwnd);
     if std::env::args().any(|a| a == "--settings") {
         app.open_settings();
     }

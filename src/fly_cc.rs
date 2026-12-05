@@ -77,6 +77,8 @@ pub struct ControlCenter {
     drag: Option<(u32, f32)>,
     bright_job: Job<u8>,
     vol_job: Job<f32>,
+    /// one read_media worker at a time: a hung media/COM call used to get a fresh thread every 2 s
+    reading: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn wifi_sub(on: bool) -> String {
@@ -136,6 +138,7 @@ impl ControlCenter {
             hwnd: 0, st: Arc::new(Mutex::new(st)), dark: sysctl::dark(), power: sysctl::power_mode(),
             saver: LAST_SAVER.load(std::sync::atomic::Ordering::Relaxed), drag: None,
             bright_job: Arc::new(Mutex::new((None, false))), vol_job: Arc::new(Mutex::new((None, false))),
+            reading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -246,7 +249,18 @@ impl Content for ControlCenter {
         });
     }
     fn tick(&mut self) {
-        self.work(read_media);
+        if self.reading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return; // the previous read is still in the media session (or stuck in COM)
+        }
+        let reading = self.reading.clone();
+        let st = self.st.clone();
+        let spawned = std::thread::Builder::new().name("media".into()).spawn(move || {
+            read_media(&st);
+            reading.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.reading.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn press(&mut self, id: u32, fx: f32) {

@@ -32,6 +32,8 @@ const SIDE: f64 = 10.0; // from the screen edges
 const CB_APPBAR: u32 = WM_APP + 21;
 /// an update worker finished (update::take_install has its result)
 const WM_UPDATE_DONE: u32 = WM_APP + 22;
+/// the "Check for Updates" worker finished (update::take_check has its result)
+const WM_UPDATE_CHECKED: u32 = WM_APP + 23;
 const TIMER_TICK: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 /// a new wallpaper has faded in: read the desktop again
@@ -45,6 +47,7 @@ const VK_F11: u8 = 0x7A;
 
 pub enum BarEv {
     UpdateDone,
+    UpdateChecked,
     Move(i32),
     Leave,
     Up(i32),
@@ -325,6 +328,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         CB_APPBAR => push(Ev::Bar(BarEv::AppBar(w.0, l.0))),
         WM_UPDATE_DONE => push(Ev::Bar(BarEv::UpdateDone)),
+        WM_UPDATE_CHECKED => push(Ev::Bar(BarEv::UpdateChecked)),
         _ => {}
     }
     DefWindowProcW(h, msg, w, l)
@@ -515,7 +519,8 @@ impl MenuBar {
             Some(n) => n.clone(),
             None => {
                 let (exe, aumid) = self.shell.process_info(pid);
-                let aumid = shell::window_aumid(h).or(aumid);
+                // a hung window's property store can block; the process AUMID is enough for its menu title
+                let aumid = if unsafe { IsHungAppWindow(h).as_bool() } { aumid } else { shell::window_aumid(h).or(aumid) };
                 let is = |suffix: &str| exe.as_deref().is_some_and(|e| e.to_lowercase().ends_with(suffix));
                 let name = if is("\\explorer.exe") {
                     crate::i18n::t("File Explorer").to_string()
@@ -652,6 +657,7 @@ impl MenuBar {
             BarEv::AppBar(2 /* ABN_FULLSCREENAPP */, _) => return Some(BarAct::Fullscreen),
             BarEv::AppBar(..) => {}
             BarEv::UpdateDone => return self.update_done(),
+            BarEv::UpdateChecked => return self.update_checked(),
             BarEv::Wallpaper => {
                 crate::gfx::forget_desktop();
                 crate::flyout::forget_backdrop();
@@ -937,18 +943,24 @@ impl MenuBar {
                 }
             }
             Do::CheckUpdate => {
-                let cur = crate::update::CURRENT;
-                match crate::update::check() {
-                    Ok(Some((v, url))) => {
-                        self.update = true;
-                        return self.offer_update(&v, &url);
+                // WinHTTP has 10 s timeouts per phase; this used to run on the frame loop and froze the dock
+                // for up to ~40 s on a bad network. The worker posts the result back as WM_UPDATE_CHECKED.
+                if crate::update::begin_check() {
+                    let h = self.hwnd.0 as isize;
+                    let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+                        let r = crate::update::check();
+                        crate::update::finish_check(r);
+                        unsafe {
+                            let _ = PostMessageW(HWND(h as *mut _), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                    if spawned.is_err() {
+                        // no worker to post the message: show the failure here (this is only a thread-start failure)
+                        crate::update::finish_check(Err(crate::i18n::t("the update check could not start").to_string()));
+                        return self.update_checked();
                     }
-                    Ok(None) => inform(self.hwnd, &crate::i18n::fill("MacDock {} is the latest version.", cur)),
-                    Err(e) => inform(self.hwnd, &crate::i18n::fill("Could not check for updates: {}.", &e)),
                 }
-                self.update = crate::update::available().is_some();
-                self.dirty = true;
-                self.render();
+                return None;
             }
             Do::Quit => return Some(BarAct::Quit),
         }
@@ -992,6 +1004,22 @@ impl MenuBar {
                 None
             }
         }
+    }
+
+    /// The "Check for Updates" worker finished: same dialogs as the old synchronous path, now off the frame loop.
+    fn update_checked(&mut self) -> Option<BarAct> {
+        match crate::update::take_check()? {
+            Ok(Some((v, url))) => {
+                self.update = true;
+                return self.offer_update(&v, &url);
+            }
+            Ok(None) => inform(self.hwnd, &crate::i18n::fill("MacDock {} is the latest version.", crate::update::CURRENT)),
+            Err(e) => inform(self.hwnd, &crate::i18n::fill("Could not check for updates: {}.", &e)),
+        }
+        self.update = crate::update::available().is_some();
+        self.dirty = true;
+        self.render();
+        None
     }
 
     // -------------------------------------------------------------- layout and drawing

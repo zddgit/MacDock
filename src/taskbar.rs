@@ -150,16 +150,17 @@ pub fn hide() {
             appbar_message(ABM_SETSTATE, &mut d);
         }
         for b in bars() {
-            let _ = ShowWindow(b, SW_HIDE);
+            let _ = ShowWindowAsync(b, SW_HIDE);
         }
     }
     HIDDEN.set(true);
     watch(main);
 }
 
-/// Explorer re-shows the taskbar after restarts or display changes.
+/// Explorer re-shows the taskbar after restarts or display changes. The caller only invokes this while the
+/// user's HideTaskbar setting is on; if the first hide ran before Explorer was ready, this retries it.
 pub fn keep_hidden() {
-    if HIDDEN.get() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
+    if bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
         hide();
     }
 }
@@ -173,8 +174,12 @@ pub fn restore(force: bool) {
     unwatch();
     let Some((main, _)) = main_bar() else { return };
     unsafe {
-        let mut d = data(main, if hidden { ORIGINAL.get() } else { 0 });
-        appbar_message(ABM_SETSTATE, &mut d);
+        // Only put back the autohide state this process changed. With --restore after a crash we no longer
+        // know the original state; writing 0 here would turn the user's autohide taskbar into always-visible.
+        if hidden {
+            let mut d = data(main, ORIGINAL.get());
+            appbar_message(ABM_SETSTATE, &mut d);
+        }
         for b in bars() {
             let _ = ShowWindow(b, SW_SHOW);
         }
