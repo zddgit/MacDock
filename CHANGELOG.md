@@ -6,6 +6,16 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+### Fixed
+- Minimizing from a window's title bar flashed: the window vanished a frame before the genie appeared. The
+  handle-leak fix had removed the watch on the minimize button together with the mouse hook that leaked; it is
+  back on raw input (`RIDEV_INPUTSINK`), so the snapshot is on screen before the window goes, still without the
+  handle leak.
+- While MacDock ran, kernel `Section` and `ALPC Port` handles kept piling up and free space on C: fell with
+  them: the menu bar re-registered as an AppBar on every `ABN_POSCHANGED`, the genie's low-level mouse hook
+  left a handle pair behind on every mouse event, and Windows 10 built the live-glass capture path it cannot
+  use. See `docs/2026-12-04-handle-leak.md`.
+
 ## [0.6.2] - 2026-12-03
 
 ### Fixed

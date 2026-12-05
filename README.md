@@ -148,7 +148,7 @@ notification-area icons (Discord, Steam, …).
 ### It stays out of the way
 
 - Dock and menu bar are real **AppBars**: maximized windows stop at them.
-- A fullscreen game hides both, puts the render loop to sleep and removes the mouse hook. On the
+- A fullscreen game hides both, puts the render loop to sleep and removes the mouse input watch. On the
   author's laptop that measured 0.00% CPU and a 17 MB working set while a game was in front.
 - Idle on the desktop: 0.03% of the CPU (about 1% of one core) and about 117 MB private memory. Most of that
   memory is the one Direct3D device the live Liquid Glass and the GPU genie share (the Intel iGPU driver alone
@@ -234,13 +234,13 @@ a second, so a video playing behind the dock costs about 0.1 s of CPU per second
 <details>
 <summary><b>A genie with no flash</b></summary>
 
-For a title-bar minimize, a low-level mouse hook (on its own thread) sees the press on the minimize button
-and MacDock pre-draws the first frame from a fresh snapshot; on release the overlay is shown from the hook
-itself, so the animation is already up when the window disappears. The mesh is drawn into a DirectComposition
-swap chain, and animation time comes from DWM's vblank clock rather than when the frame happened to run, so
-no frame lands early or late. Windows covered by others are read with `PrintWindow` (about 12-22 ms each, in
-parallel) so a minimize-all can animate them too. Snapshots of minimized windows are saved to disk, so windows
-minimized before a restart still animate on restore.
+For a title-bar minimize, a raw-input watch (on a thread of its own, with no hook and no handles) sees the
+press on the minimize button and MacDock pre-draws the first frame from a fresh snapshot; on release the
+overlay is shown from that watch thread itself, so the animation is already up when the window disappears. The
+mesh is drawn into a DirectComposition swap chain, and animation time comes from DWM's vblank clock rather than
+when the frame happened to run, so no frame lands early or late. Windows covered by others are read with
+`PrintWindow` (about 12-22 ms each, in parallel) so a minimize-all can animate them too. Snapshots of minimized
+windows are saved to disk, so windows minimized before a restart still animate on restore.
 </details>
 
 <details>

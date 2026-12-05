@@ -185,7 +185,9 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
 impl Backdrop {
     pub fn new(notify: HWND, primary: bool) -> Option<Backdrop> {
         unsafe {
-            if !GraphicsCaptureSession::IsSupported().ok()? {
+            // Live capture needs borderless capture (Windows 11). On Windows 10 it would never start, so do not
+            // install the global window-event hooks or build a D3D device for it at all.
+            if !crate::genie::borderless_capture() || !GraphicsCaptureSession::IsSupported().ok()? {
                 return None;
             }
             let (dev, ctx) = crate::gfx::d3d()?; // shared with the GPU genie, multithread-protected

@@ -646,9 +646,8 @@ impl MenuBar {
                 SetTimer(self.hwnd, TIMER_DISPLAY, 400, None);
             },
             BarEv::AppBar(1 /* ABN_POSCHANGED */, _) => {
-                if !self.hidden {
-                    self.reserve();
-                }
+                // The top strip never moves. Re-reserving here used to run on every auto-hide tick of the
+                // taskbar, and each SHAppBarMessage call leaks a section handle on Windows 10.
             }
             BarEv::AppBar(2 /* ABN_FULLSCREENAPP */, _) => return Some(BarAct::Fullscreen),
             BarEv::AppBar(..) => {}

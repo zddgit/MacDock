@@ -4,18 +4,22 @@
 //! pushed each frame (UpdateLayeredWindow with a source point), so the cost follows what is on screen.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{IntSize, Pixmap};
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWM_TIMING_INFO};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
+    RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::genie_gpu::{Gpu, Look};
@@ -30,9 +34,8 @@ const MAX_MINIMIZED: usize = 6; // in memory (and SNAP_BYTES_MINIMIZED); older o
 const TIMER_CAPTURE: usize = 1;
 const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
+const TIMER_HOVER: usize = 4;
 const WM_CAPTURED: u32 = WM_APP + 5;
-const WM_HOOK_DOWN: u32 = WM_APP + 6;
-const WM_HOOK_UP: u32 = WM_APP + 7;
 const HTMINBUTTON: isize = 8;
 
 pub enum GenieEv {
@@ -40,6 +43,7 @@ pub enum GenieEv {
     Captured,
     Down(i32, i32),
     Up,
+    Hover(i32, i32),
     Display,
 }
 
@@ -132,7 +136,7 @@ pub fn set_min_animate(on: bool) {
 
 // ------------------------------------------------------------------ geometry
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct R {
     pub x: f64,
     pub y: f64,
@@ -156,10 +160,10 @@ impl R {
     }
 }
 
-/// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
-fn rounded_corners() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+/// Windows build number (22000 = Windows 11, 20348 = Server 2022 with borderless capture).
+fn windows_build() -> u32 {
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
         use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
         let mut buf = [0u16; 16];
         let mut len = (buf.len() * 2) as u32;
@@ -167,8 +171,19 @@ fn rounded_corners() -> bool {
             RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
         };
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        r.is_ok() && String::from_utf16_lossy(&buf[..n]).parse::<u32>().is_ok_and(|b| b >= 22000)
+        if r.is_err() { return 0; }
+        String::from_utf16_lossy(&buf[..n]).parse().unwrap_or(0)
     })
+}
+
+/// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
+pub(crate) fn rounded_corners() -> bool {
+    windows_build() >= 22000
+}
+
+/// Borderless window capture (`SetIsBorderRequired`) arrived with Windows Server 2022 / Windows 11.
+pub(crate) fn borderless_capture() -> bool {
+    windows_build() >= 20348
 }
 
 /// The look of a window at `win` (screen pixels) the way DWM draws it: rounded corners on Windows 11 and a
@@ -419,9 +434,14 @@ fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
         let out = match CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(dib) => {
                 let old = SelectObject(mdc, dib);
-                SetStretchBltMode(mdc, HALFTONE);
-                let _ = SetBrushOrgEx(mdc, 0, 0, None);
-                let _ = StretchBlt(mdc, 0, 0, dw, dh, sdc, r.left, r.top, w, h, SRCCOPY);
+                if dw == w && dh == h {
+                    // no scaling: a plain copy is 18 ms faster on a maximized window than HALFTONE
+                    let _ = BitBlt(mdc, 0, 0, dw, dh, sdc, r.left, r.top, SRCCOPY);
+                } else {
+                    SetStretchBltMode(mdc, HALFTONE);
+                    let _ = SetBrushOrgEx(mdc, 0, 0, None);
+                    let _ = StretchBlt(mdc, 0, 0, dw, dh, sdc, r.left, r.top, w, h, SRCCOPY);
+                }
                 let _ = GdiFlush();
                 SelectObject(mdc, old);
                 let mut v = std::slice::from_raw_parts(bits as *const u8, (dw * dh * 4) as usize).to_vec();
@@ -619,72 +639,188 @@ fn describe(h: HWND) -> String {
     format!("pid {pid} ({:?})", h.0)
 }
 
-// ------------------------------------------------------------------ the low-level mouse hook
-// It runs on its own thread with its own message loop, so input never waits on our frame loop. It only
-// posts to the overlay, except on release over an armed minimize button: then it shows the overlay at once.
+// ------------------------------------------------------------------ overlay window
 
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 static SHOW_ON_UP: AtomicIsize = AtomicIsize::new(0); // the overlay window holding the armed frame
 static ARMED_FOR: AtomicIsize = AtomicIsize::new(0);
 static ARM_X: AtomicI32 = AtomicI32::new(0);
 static ARM_Y: AtomicI32 = AtomicI32::new(0);
-static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+/// the armed frame went on screen on release, so the overlay is already there when the window goes
+static REVEALED: AtomicBool = AtomicBool::new(false);
 
 fn hwnd_of(v: isize) -> HWND {
     HWND(v as *mut _)
 }
 
-/// The window's thread holds the mouse capture (DefWindowProc tracking its caption button): the release then
-/// still reaches it under our overlay. WinUI 3 / custom title bars don't capture, so they wait for the event.
-fn holds_capture(h: HWND) -> bool {
+/// Is (x, y) over the window's minimize button? The question goes to the window itself (WM_NCHITTEST), which
+/// knows its caption layout however it draws it; a hung window answers nothing and is skipped.
+fn is_min_button(h: HWND, x: i32, y: i32) -> bool {
     unsafe {
-        let tid = GetWindowThreadProcessId(h, None);
-        let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        tid != 0 && GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndCapture.0.is_null() && GetAncestor(gi.hwndCapture, GA_ROOT) == h
+        let lp = LPARAM((((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize);
+        let mut hit = 0usize;
+        SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 != 0 && hit as isize == HTMINBUTTON
     }
 }
 
-unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
+/// The top-right corner of a window, where its minimize button is: 320x110 DIP covers any caption and DPI.
+fn in_corner_zone(h: HWND, x: i32, y: i32) -> bool {
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(h, &mut wr).is_err() {
+            return false;
+        }
+        let s = (windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f64 / 96.0).clamp(1.0, 4.0);
+        x >= wr.right - (320.0 * s) as i32 && x <= wr.right && y >= wr.top && y <= wr.top + (110.0 * s) as i32
+    }
+}
+
+/// The strip at the bottom of the monitor a window is on, where the dock and its icons sit (wide enough for any
+/// dock height: 400 DIP). The arm draws into window ∪ strip, so the animation's surface is already big enough
+/// and the visible overlay is never moved or resized as it starts.
+fn dock_band(win: R) -> R {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let rc = RECT { left: win.x as i32, top: win.y as i32, right: win.right() as i32, bottom: win.bottom() as i32 };
+    unsafe {
+        let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return win;
+        }
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let s = (dx.max(96) as f64 / 96.0).clamp(1.0, 4.0);
+        let m = mi.rcMonitor;
+        let top = ((m.bottom as f64 - 400.0 * s) as i32).max(m.top);
+        R { x: m.left as f64, y: top as f64, w: (m.right - m.left) as f64, h: (m.bottom - top) as f64 }
+    }
+}
+
+// ------------------------------------------------------------------ the minimize button, seen by raw input
+// A press on a window's minimize button arms its snapshot (drawn into the hidden overlay), and the release shows
+// it at once, before the window has finished vanishing. The earlier build watched this with a global WH_MOUSE_LL
+// hook, which left a kernel Section / ALPC port pair behind on every mouse event; raw input (`RIDEV_INPUTSINK`)
+// reports the same presses and releases with no handles. It runs on a thread of its own, so the dock still sleeps
+// while only the pointer moves.
+
+static RAW_HWND: AtomicIsize = AtomicIsize::new(0);
+static RAW_TID: AtomicU32 = AtomicU32::new(0);
+static RAW_RUNNING: AtomicBool = AtomicBool::new(false);
+static RAW_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
+const WM_RAW_DOWN: u32 = WM_APP + 6;
+const WM_RAW_UP: u32 = WM_APP + 7;
+const WM_RAW_MOVE: u32 = WM_APP + 8;
+
+/// The button flags of a WM_INPUT when it is a mouse report with a left press or release.
+fn raw_buttons(l: LPARAM) -> Option<u16> {
+    unsafe {
+        let mut ri = RAWINPUT::default();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let n = GetRawInputData(HRAWINPUT(l.0 as *mut _), RID_INPUT, Some(&mut ri as *mut _ as *mut _), &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32);
+        if n == 0 || n == u32::MAX || ri.header.dwType != RIM_TYPEMOUSE.0 {
+            return None;
+        }
+        let b = ri.data.mouse.Anonymous.Anonymous.usButtonFlags;
+        (b & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP) as u16 != 0).then_some(b)
+    }
+}
+
+/// Register the input sink against the raw-input thread's window (or remove it): WINEVENT-free, handle-free.
+fn register_raw_input(on: bool) {
+    let target = RAW_HWND.load(Ordering::SeqCst);
+    if on && target == 0 {
+        return;
+    }
+    let dev = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID usage page: generic desktop
+        usUsage: 0x02,     // mouse
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd_of(target) } else { HWND::default() },
+    };
+    unsafe {
+        if let Err(e) = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
+            log(&format!("raw input for the genie unavailable: {e}"));
+        }
+    }
+}
+
+/// The raw-input thread's window: turn presses, releases and pointer movement into posts to the overlay. The
+/// release over an armed window's minimize button shows the pre-drawn frame itself, so the animation is up
+/// before the window vanishes; movement lets the frame be drawn while the pointer still rests on the button.
+unsafe extern "system" fn raw_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_INPUT {
         let ov = hwnd_of(OVERLAY.load(Ordering::Relaxed));
-        if w.0 == WM_LBUTTONDOWN as usize {
-            let _ = PostMessageW(ov, WM_HOOK_DOWN, WPARAM(ms.pt.x as u32 as usize), LPARAM(ms.pt.y as isize));
-        } else if w.0 == WM_LBUTTONUP as usize {
-            let armed = ARMED_FOR.load(Ordering::Relaxed);
-            if armed != 0 {
-                // released where it was pressed: the window is about to minimize, so put the snapshot up now
-                // instead of waiting for the (asynchronous) minimize event
-                let near = (ms.pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12 && (ms.pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12;
-                if near && holds_capture(hwnd_of(armed)) {
-                    let _ = ShowWindowAsync(hwnd_of(SHOW_ON_UP.load(Ordering::Relaxed)), SW_SHOWNOACTIVATE);
+        if let Some(b) = raw_buttons(l) {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            if b & RI_MOUSE_LEFT_BUTTON_DOWN as u16 != 0 {
+                RAW_LEFT_DOWN.store(true, Ordering::Relaxed);
+                let _ = PostMessageW(ov, WM_RAW_DOWN, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize));
+            } else if b & RI_MOUSE_LEFT_BUTTON_UP as u16 != 0 {
+                RAW_LEFT_DOWN.store(false, Ordering::Relaxed);
+                let armed = ARMED_FOR.load(Ordering::Acquire);
+                if armed != 0 {
+                    // released where it was pressed: the window is about to minimize, so put the snapshot up now
+                    // instead of waiting for the (asynchronous) minimize event. Our overlay is click-through
+                    // (WS_EX_TRANSPARENT and HTTRANSPARENT), so an app that does not hold the mouse capture
+                    // still gets the release and minimizes.
+                    let near = (pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12 && (pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12;
+                    log(&format!("release armed={armed:#x} near={near} point={},{}", pt.x, pt.y));
+                    if near {
+                        REVEALED.store(true, Ordering::Release);
+                        let _ = ShowWindowAsync(hwnd_of(SHOW_ON_UP.load(Ordering::Relaxed)), SW_SHOWNOACTIVATE);
+                    }
+                    let _ = PostMessageW(ov, WM_RAW_UP, WPARAM(0), LPARAM(0));
                 }
-                let _ = PostMessageW(ov, WM_HOOK_UP, WPARAM(0), LPARAM(0));
+            }
+        } else if !RAW_LEFT_DOWN.load(Ordering::Relaxed) {
+            // movement: post only when the pointer is at a window's top-right corner, where the minimize button
+            // lives, so a resting pointer is noticed without waking the dock for every pixel of every move.
+            // (While the button is down nothing is posted: a caption drag passes over it without arming.)
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            if !h.0.is_null() && shell::window_pid(h) != std::process::id() && in_corner_zone(h, pt.x, pt.y) {
+                let _ = PostMessageW(ov, WM_RAW_MOVE, WPARAM(pt.x as u32 as usize), LPARAM(pt.y as isize));
             }
         }
     }
-    CallNextHookEx(None, code, w, l)
+    DefWindowProcW(h, msg, w, l)
 }
 
-fn start_mouse_hook() {
-    if HOOK_THREAD.load(Ordering::Relaxed) != 0 {
+fn start_raw_input() {
+    if RAW_TID.load(Ordering::SeqCst) != 0 {
         return;
     }
-    let _ = std::thread::Builder::new().name("mouse-hook".into()).spawn(|| unsafe {
-        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), HINSTANCE::from(GetModuleHandleW(None).unwrap_or_default()), 0);
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            DispatchMessageW(&msg);
+    RAW_RUNNING.store(true, Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("genie-input".into()).spawn(|| unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW { lpfnWndProc: Some(raw_proc), hInstance: hinst.into(), lpszClassName: w!("MacDockGenieInput"), ..Default::default() };
+        RegisterClassW(&wc);
+        // a plain window, never shown: message-only windows get no raw input, hidden ones do
+        let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("MacDockGenieInput"), w!("MacDock Genie input"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None) else {
+            return;
+        };
+        RAW_HWND.store(h.0 as isize, Ordering::SeqCst);
+        RAW_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        if RAW_RUNNING.load(Ordering::SeqCst) {
+            register_raw_input(true);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
         }
-        if let Ok(h) = hook {
-            let _ = UnhookWindowsHookEx(h);
-        }
+        let _ = DestroyWindow(h);
+        // a pause/resume may already have started the next thread: leave its globals alone
+        let _ = RAW_HWND.compare_exchange(h.0 as isize, 0, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = RAW_TID.compare_exchange(GetCurrentThreadId(), 0, Ordering::SeqCst, Ordering::SeqCst);
     });
 }
 
-fn stop_mouse_hook() {
-    let tid = HOOK_THREAD.swap(0, Ordering::Relaxed);
+fn stop_raw_input() {
+    RAW_RUNNING.store(false, Ordering::SeqCst);
+    register_raw_input(false);
+    let tid = RAW_TID.swap(0, Ordering::SeqCst);
     if tid != 0 {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -692,16 +828,15 @@ fn stop_mouse_hook() {
     }
 }
 
-// ------------------------------------------------------------------ overlay window
-
 unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => push(Ev::Genie(GenieEv::Timer(w.0))),
         WM_CAPTURED => push(Ev::Genie(GenieEv::Captured)),
-        WM_HOOK_DOWN => push(Ev::Genie(GenieEv::Down(w.0 as u32 as i32, l.0 as i32))),
-        WM_HOOK_UP => push(Ev::Genie(GenieEv::Up)),
+        WM_RAW_DOWN => push(Ev::Genie(GenieEv::Down(w.0 as u32 as i32, l.0 as i32))),
+        WM_RAW_UP => push(Ev::Genie(GenieEv::Up)),
+        WM_RAW_MOVE => push(Ev::Genie(GenieEv::Hover(w.0 as u32 as i32, l.0 as i32))),
         WM_DISPLAYCHANGE => push(Ev::Genie(GenieEv::Display)),
         WM_DPICHANGED => return LRESULT(0), // we place ourselves in pixels
         _ => {}
@@ -771,7 +906,10 @@ pub struct Genie {
     capture: Option<(isize, R, Arc<Mutex<Option<Pixmap>>>)>,
     pending: Vec<(Instant, isize)>,
     anim: Option<Anim>,
-    armed: Option<(isize, Arc<Pixmap>, R)>,
+    armed: Option<(isize, Arc<Pixmap>, R, Instant)>, // snapshot drawn into the hidden overlay, and when
+    /// when the pointer was last checked for resting on a minimize button, and where it rested meanwhile
+    hover_at: Option<Instant>,
+    hover_wait: Option<(i32, i32)>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
     gpu: Option<Gpu>,
     gpu_area: Option<R>, // GPU path: where the overlay sits on screen
@@ -794,7 +932,7 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
-            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, armed: None, surface: None,
+            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, armed: None, hover_at: None, hover_wait: None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, original_min_animate: None, paused: false, stores: 0,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(),
         }
@@ -805,14 +943,14 @@ impl Genie {
         self.original_min_animate = Some(read_min_animate().unwrap_or(true));
         set_min_animate(false);
         self.clean_persisted();
-        start_mouse_hook();
+        start_raw_input();
         unsafe {
             SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
         }
     }
 
     pub fn stop(&mut self) {
-        stop_mouse_hook();
+        stop_raw_input();
         if let Some(on) = self.original_min_animate.take() {
             set_min_animate(on);
         }
@@ -833,8 +971,8 @@ impl Genie {
         self.paused = on;
         unsafe {
             if on {
+                stop_raw_input();
                 let _ = KillTimer(self.hwnd, TIMER_CAPTURE);
-                stop_mouse_hook();
                 self.disarm();
                 self.snaps.retain(|&k, _| IsIconic(hwnd_of(k)).as_bool());
                 self.surface = None;
@@ -842,7 +980,7 @@ impl Genie {
                 self.gpu_area = None;
                 self.gpu_tried = false;
             } else {
-                start_mouse_hook();
+                start_raw_input();
                 SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
             }
         }
@@ -1114,51 +1252,121 @@ impl Genie {
         self.surface = None;
     }
 
-    /// While a window's minimize button is held, draw its snapshot into the hidden overlay; the release (in
-    /// the hook thread) only has to show it, since the frame is already there.
+    /// While a window's minimize button is held, draw its snapshot into the hidden overlay; the release (on the
+    /// raw-input thread) only has to show it, since the frame is already there.
     fn maybe_arm(&mut self, x: i32, y: i32) {
-        if self.anim.is_some() || self.armed.is_some() || self.paused {
+        if self.anim.is_some() || self.paused {
             return;
         }
         unsafe {
-            let pt = windows::Win32::Foundation::POINT { x, y };
+            let pt = POINT { x, y };
             let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
             if h.0.is_null() || shell::window_pid(h) == std::process::id() {
+                self.disarm();
                 return;
             }
-            let lp = LPARAM((((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize);
-            let mut hit = 0usize;
-            if SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 == 0 || hit as isize != HTMINBUTTON {
+            if !is_min_button(h, x, y) {
+                self.disarm();
                 return;
             }
+            // the release is compared with the point the button was pressed at
+            if self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize) {
+                ARM_X.store(x, Ordering::Relaxed);
+                ARM_Y.store(y, Ordering::Relaxed);
+            }
+            self.arm(h, x, y, "press");
+        }
+    }
+
+    /// Arm `h` for the minimize button at (x, y): draw the window's picture into the hidden overlay, already
+    /// covering the strip at the bottom of its monitor where the dock's icon sits. The release then only has to
+    /// show the overlay, and the animation never has to move or resize a visible overlay (which showed the old
+    /// picture shifted, with the desktop behind it, for a frame).
+    fn arm(&mut self, h: HWND, x: i32, y: i32, why: &str) {
+        let key = h.0 as isize;
+        let t0 = Instant::now();
+        let Some(rect) = window_rect(h).map(|r| R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 }) else { return };
+        if let Some((k, _, r, at)) = &self.armed {
+            if *k == key && *r == rect && at.elapsed() < Duration::from_millis(1500) {
+                return; // already ready, and recent enough
+            }
+        }
+        self.disarm();
+        // a recent snapshot of this window at this place is as good as a fresh one; grabbing the screen here
+        // costs ~50 ms on a maximized window, which a quick click does not have
+        let fresh = self.snaps.get(&key).is_some_and(|s| s.at.elapsed() < Duration::from_millis(1500) && s.rect == rect);
+        if !fresh {
             self.capture(h, true);
-            let Some(s) = self.snaps.get(&(h.0 as isize)) else { return };
-            let (img, rect) = (s.img.clone(), s.rect);
-            self.ensure_surface(rect);
-            self.draw(&img, rect, rect, 0.0);
-            self.armed = Some((h.0 as isize, img, rect));
-            ARM_X.store(x, Ordering::Relaxed);
-            ARM_Y.store(y, Ordering::Relaxed);
-            SHOW_ON_UP.store(self.overlay().0 as isize, Ordering::Relaxed);
-            ARMED_FOR.store(h.0 as isize, Ordering::Relaxed);
+        }
+        let Some(s) = self.snaps.get(&key) else { return };
+        let (img, srect) = (s.img.clone(), s.rect);
+        let age = s.at.elapsed().as_secs_f64() * 1e3;
+        self.ensure_surface(srect.union(&dock_band(srect)));
+        self.draw(&img, srect, srect, 0.0);
+        self.armed = Some((key, img, srect, Instant::now()));
+        // the order matters: the input thread reads ARMED_FOR first, and it must see the rest of these first
+        ARM_X.store(x, Ordering::Relaxed);
+        ARM_Y.store(y, Ordering::Relaxed);
+        SHOW_ON_UP.store(self.overlay().0 as isize, Ordering::Relaxed);
+        REVEALED.store(false, Ordering::Relaxed);
+        ARMED_FOR.store(key, Ordering::Release);
+        log(&format!("arm ({why}) {:.0}x{:.0} in {:.0} ms, snapshot {age:.0} ms old{}", srect.w, srect.h, t0.elapsed().as_secs_f64() * 1e3, if fresh { "" } else { " (fresh grab)" }));
+    }
+
+    /// The pointer moved (throttled): while it rests on a minimize button, arm at once, so even the fastest
+    /// click finds the frame ready. Cheap checks first; the cross-process hit test runs a few times a second at
+    /// most, and only near a caption's right end where the button lives.
+    fn hover(&mut self, x: i32, y: i32) {
+        if self.anim.is_some() || self.paused {
+            return;
+        }
+        if self.hover_at.is_some_and(|t| t.elapsed() < Duration::from_millis(60)) {
+            // too soon for another hit test: remember the point and run it once the throttle is over, so the
+            // place the pointer came to rest is always looked at (no move follows a resting pointer)
+            self.hover_wait = Some((x, y));
+            unsafe {
+                SetTimer(self.hwnd, TIMER_HOVER, 60, None);
+            }
+            return;
+        }
+        unsafe {
+            let pt = POINT { x, y };
+            let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+            if h.0.is_null() || shell::window_pid(h) == std::process::id() || IsIconic(h).as_bool() {
+                return;
+            }
+            if self.armed.as_ref().is_some_and(|a| a.0 == h.0 as isize) {
+                return; // ready for this window already
+            }
+            if !in_corner_zone(h, x, y) {
+                return;
+            }
+            self.hover_at = Some(Instant::now());
+            self.hover_wait = None;
+            if !is_min_button(h, x, y) {
+                return;
+            }
+            self.arm(h, x, y, "hover");
         }
     }
 
     fn disarm(&mut self) {
         ARMED_FOR.store(0, Ordering::Relaxed);
+        REVEALED.store(false, Ordering::Relaxed);
         if self.armed.take().is_some() && self.anim.is_none() {
             self.hide_overlay();
         }
     }
 
     /// One window; both rects in screen pixels. False if the overlay is busy.
-    fn play(&mut self, img: Arc<Pixmap>, win: R, icon: R, restore: bool, started: Then, done: Then) -> bool {
-        self.play_set(vec![Item { h: 0, img, win, delay: 0.0 }], icon, restore, started, done)
+    fn play(&mut self, img: Arc<Pixmap>, win: R, icon: R, restore: bool, started: Then, done: Then, immediate: bool) -> bool {
+        self.play_set(vec![Item { h: 0, img, win, delay: 0.0 }], icon, restore, started, done, immediate)
     }
 
     /// Several windows, back to front. Minimizing, the front one leaves first; restoring, it arrives last, so
-    /// it ends up on top.
-    fn play_set(&mut self, mut items: Vec<Item>, icon: R, restore: bool, started: Then, done: Then) -> bool {
+    /// it ends up on top. `immediate`: the window is already going (a title-bar minimize), so the motion starts
+    /// at once instead of waiting for our first frame to be composed.
+    fn play_set(&mut self, mut items: Vec<Item>, icon: R, restore: bool, started: Then, done: Then, immediate: bool) -> bool {
         if items.is_empty() {
             return false;
         }
@@ -1174,8 +1382,12 @@ impl Genie {
         for (i, it) in items.iter_mut().enumerate() {
             it.delay = STAGGER * if restore { i } else { n - 1 - i } as f64;
         }
+        // the armed frame is already on screen (its release put it there): skip the frames that wait for our
+        // first frame to be composed, so the motion starts at once. A dock minimize that merely shares the
+        // snapshot with an armed frame was never revealed, so it still waits for its first frame.
         let front = items.last().unwrap();
-        let prepared = n == 1 && self.armed.as_ref().is_some_and(|a| Arc::ptr_eq(&a.1, &front.img));
+        let revealed = REVEALED.swap(false, Ordering::Acquire);
+        let prepared = n == 1 && revealed && self.armed.as_ref().is_some_and(|a| Arc::ptr_eq(&a.1, &front.img));
         self.armed = None;
         ARMED_FOR.store(0, Ordering::Relaxed);
         let area = items.iter().fold(icon, |a, it| a.union(&it.win));
@@ -1186,8 +1398,11 @@ impl Genie {
         unsafe {
             let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
         }
+        if prepared || immediate {
+            log(&format!("{} {}x{:.0} starts at once (prepared={prepared} revealed={revealed})", if restore { "restore" } else { "minimize" }, area.w, area.h));
+        }
         self.anim = Some(Anim {
-            items, icon, restore, duration: if restore { self.secs.1 } else { self.secs.0 }, frame: if prepared { 2 } else { 0 },
+            items, icon, restore, duration: if restore { self.secs.1 } else { self.secs.0 }, frame: if prepared || immediate { 2 } else { 0 },
             start: Instant::now(), vsync: None, started, done, finished: None, shown: None, stats: Stats::default(),
         });
         true
@@ -1287,7 +1502,7 @@ impl Genie {
 
     /// A window started minimizing (title bar, keyboard, anything): fly its snapshot into the dock.
     pub fn on_minimize_start(&mut self, h: HWND, icon: R) {
-        ARMED_FOR.store(0, Ordering::Relaxed);
+        ARMED_FOR.store(0, Ordering::Relaxed); // the press/release arm (if any) is spent either way
         let key = h.0 as isize;
         let in_batch = match self.stack_batch.iter().position(|&k| k == key) {
             Some(i) => {
@@ -1313,7 +1528,7 @@ impl Genie {
             self.stack_seq += 1;
             self.stack.insert(key, self.stack_seq);
         }
-        if !self.play(img, rect, icon, false, Then::Nothing, Then::Nothing) {
+        if !self.play(img, rect, icon, false, Then::Nothing, Then::Nothing, true) {
             self.disarm();
         }
     }
@@ -1370,7 +1585,7 @@ impl Genie {
             self.stack_batch.push(w.0 as isize);
         }
         self.prune();
-        if !self.play_set(items, icon, false, Then::Minimize(wins.clone()), Then::Nothing) {
+        if !self.play_set(items, icon, false, Then::Minimize(wins.clone()), Then::Nothing, false) {
             minimize_all(&wins);
         }
     }
@@ -1408,7 +1623,7 @@ impl Genie {
             then.run();
             return;
         }
-        if !self.play_set(items, icon, true, Then::Nothing, then.clone()) {
+        if !self.play_set(items, icon, true, Then::Nothing, then.clone(), false) {
             log(&format!("restore skipped, overlay busy: {}", describe(front)));
             then.run();
         }
@@ -1451,9 +1666,19 @@ impl Genie {
                     self.disarm();
                 }
             }
+            GenieEv::Timer(TIMER_HOVER) => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_HOVER);
+                }
+                self.hover_at = None;
+                if let Some((x, y)) = self.hover_wait.take() {
+                    self.hover(x, y);
+                }
+            }
             GenieEv::Timer(_) => {}
             GenieEv::Captured => self.captured(),
             GenieEv::Down(x, y) => self.maybe_arm(x, y),
+            GenieEv::Hover(x, y) => self.hover(x, y),
             GenieEv::Up => unsafe {
                 SetTimer(self.hwnd, TIMER_DISARM, 220, None);
             },
@@ -1470,6 +1695,122 @@ impl Genie {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    /// How long the arm path takes for a maximized window: grab, allocate, upload. Plus whether growing the
+    /// visible overlay to the animation's area blanks or shifts what is on screen.
+    /// cargo test --release arm_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn arm_probe() {
+        let r = RECT { left: 0, top: 0, right: 2560, bottom: 1410 };
+        let t = Instant::now();
+        let first = grab(r, SNAP_W);
+        println!("grab 2560x1410: {:.1} ms ({})", t.elapsed().as_secs_f64() * 1e3, if first.is_some() { "ok" } else { "failed" });
+        let t = Instant::now();
+        let n = 5;
+        for _ in 0..n {
+            let _ = grab(r, SNAP_W);
+        }
+        println!("grab again: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / n as f64);
+        let Some(img) = first else { return };
+        let img = Arc::new(img);
+        let win = R { x: 0.0, y: 0.0, w: 2560.0, h: 1410.0 };
+        let mut g = Gpu::new().expect("gpu");
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        let t = Instant::now();
+        g.set_area(0, 0, 2562, 1512).expect("area");
+        println!("set_area (from released 1x1): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        let rows = shape(win, win, 0.0);
+        for i in 0..3 {
+            let snap = Arc::new((*img).clone()); // a fresh snapshot every minimize: new texture, new mips
+            let t = Instant::now();
+            g.draw_many(&[(&snap, rows.as_slice(), Look::flat(2560.0, 1410.0))], (0.0, 0.0), 1.0).expect("draw");
+            println!("draw {} (new texture: upload + mips + present): {:.1} ms", i + 1, t.elapsed().as_secs_f64() * 1e3);
+        }
+        let t = Instant::now();
+        g.draw_many(&[(&img, rows.as_slice(), Look::flat(2560.0, 1410.0))], (0.0, 0.0), 1.0).expect("draw");
+        println!("draw (cached texture): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        unsafe { let _ = ShowWindow(g.hwnd, SW_SHOWNOACTIVATE); }
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        let px = |x: i32, y: i32| crate::gfx::capture_screen(x, y, 2, 2).map(|p| p.data()[..4].to_vec());
+        let (mx, my) = (1200, 700);
+        println!("after show: {:?}", px(mx, my));
+        // the animation's area: the window plus the dock's strip at the bottom
+        let area = win.union(&R { x: 0.0, y: 1250.0, w: 2560.0, h: 350.0 });
+        let t = Instant::now();
+        g.set_area(area.x as i32, area.y as i32, area.w as u32 + 2, area.h as u32 + 2).expect("area2");
+        println!("grow while visible: {:.1} ms, now {:?}", t.elapsed().as_secs_f64() * 1e3, px(mx, my));
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        println!("grow + flush, before redraw: {:?}", px(mx, my));
+        g.draw_many(&[(&img, rows.as_slice(), Look::flat(2560.0, 1410.0))], (area.x, area.y), 1.0).expect("draw2");
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        println!("after redraw: {:?}", px(mx, my));
+        unsafe { let _ = ShowWindow(g.hwnd, SW_HIDE); }
+    }
+
+    /// Does growing the visible overlay with a moved origin shift the picture for a frame (as when the animation's
+    /// area is the window plus an icon to its left)? And what does a 1:1 BitBlt save over StretchBlt HALFTONE?
+    /// cargo test --release shift_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn shift_probe() {
+        let (w, h) = (500u32, 400u32);
+        let mut tex = Pixmap::new(w, h).unwrap();
+        for (i, px) in tex.data_mut().chunks_mut(4).enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            px.copy_from_slice(&[255, (x * 255 / w) as u8, (y * 255 / h) as u8, 255]);
+        }
+        let img = Arc::new(tex);
+        let win = R { x: 300.0, y: 300.0, w: w as f64, h: h as f64 };
+        let mut g = Gpu::new().expect("gpu");
+        g.set_area(300, 300, w, h).expect("area");
+        let rows = shape(win, win, 0.0);
+        g.draw_many(&[(&img, rows.as_slice(), Look::flat(w as f64, h as f64))], (win.x, win.y), 1.0).expect("draw");
+        unsafe {
+            let _ = ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        }
+        let px = |x: i32, y: i32| crate::gfx::capture_screen(x, y, 1, 1).map(|p| p.data()[..4].to_vec());
+        println!("at rest: left {:?}, right edge {:?}", px(320, 500), px(780, 500));
+        // grow to the window plus an icon area to the left: origin moves from 300 to 100
+        let area = win.union(&R { x: 100.0, y: 500.0, w: 64.0, h: 64.0 });
+        g.set_area(area.x as i32, area.y as i32, area.w as u32, area.h as u32).expect("area2");
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        println!("grow + flush, before redraw: left {:?}, right edge {:?}", px(320, 500), px(780, 500));
+        g.draw_many(&[(&img, rows.as_slice(), Look::flat(w as f64, h as f64))], (area.x, area.y), 1.0).expect("draw2");
+        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+        println!("after redraw: left {:?}, right edge {:?}", px(320, 500), px(780, 500));
+        unsafe { let _ = ShowWindow(g.hwnd, SW_HIDE); }
+        // 1:1 grab: StretchBlt HALFTONE vs BitBlt
+        unsafe {
+            let sdc = GetDC(HWND::default());
+            let mdc = CreateCompatibleDC(sdc);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: 2560, biHeight: -1410, biPlanes: 1, biBitCount: 32, ..Default::default() },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            if let Ok(dib) = CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                let old = SelectObject(mdc, dib);
+                let t = Instant::now();
+                for _ in 0..5 {
+                    SetStretchBltMode(mdc, HALFTONE);
+                    let _ = StretchBlt(mdc, 0, 0, 2560, 1410, sdc, 0, 0, 2560, 1410, SRCCOPY);
+                }
+                let stretch = t.elapsed().as_secs_f64() * 1e3 / 5.0;
+                let t = Instant::now();
+                for _ in 0..5 {
+                    let _ = BitBlt(mdc, 0, 0, 2560, 1410, sdc, 0, 0, SRCCOPY);
+                }
+                let blt = t.elapsed().as_secs_f64() * 1e3 / 5.0;
+                println!("2560x1410 to a DIB: StretchBlt HALFTONE {stretch:.1} ms, BitBlt {blt:.1} ms");
+                SelectObject(mdc, old);
+                let _ = DeleteObject(dib);
+            }
+            let _ = DeleteDC(mdc);
+            ReleaseDC(HWND::default(), sdc);
+        }
+    }
 
     /// cargo test --release genie_bench -- --ignored --nocapture
     #[test]
