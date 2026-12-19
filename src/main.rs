@@ -52,6 +52,7 @@ mod winkey;
 mod wireless;
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -839,6 +840,52 @@ fn set_spotlight_hotkey(on: bool) {
     }
 }
 
+// On Windows 10 DwmFlush waits for a compositor that is not pacing this layered overlay: during a genie it
+// took a few refresh periods per frame. The genie is time-based, so pace its frames by the monitor clock instead.
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+}
+
+fn refresh_period() -> Duration {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, VREFRESH};
+    unsafe {
+        let dc = GetDC(HWND::default());
+        let hz = GetDeviceCaps(dc, VREFRESH);
+        let _ = ReleaseDC(HWND::default(), dc);
+        if hz >= 30 { Duration::from_secs_f64(1.0 / hz as f64) } else { Duration::from_millis(16) }
+    }
+}
+
+fn pace_genie_win10() {
+    use std::cell::Cell;
+    thread_local! {
+        static NEXT: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| { unsafe { let _ = timeBeginPeriod(1); } });
+    let period = refresh_period();
+    let now = Instant::now();
+    let target = NEXT.with(|n| {
+        let t = match n.get() {
+            Some(p) => p + period,
+            None => now,
+        };
+        let t = if t + period < now { now + period } else { t };
+        n.set(Some(t));
+        t
+    });
+    if target > now {
+        let wait = target - now;
+        if wait > Duration::from_millis(2) {
+            std::thread::sleep(wait - Duration::from_micros(800));
+        }
+        while Instant::now() < target {
+            std::hint::spin_loop();
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--restore") {
         // escape hatch if the dock was killed while the taskbar was hidden
@@ -1001,7 +1048,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             if app.awake() {
                 let t0 = std::time::Instant::now();
                 hang::mark(hang::FRAME, 0, 0);
-                if app.dock.awake {
+                // The CPU genie needs the frame budget on Win10; the dock catches up after it lands.
+                let genie_busy = app.genie.as_ref().is_some_and(|g| g.busy());
+                if app.dock.awake && !(genie_busy && !crate::gfx::windows_11()) {
                     app.dock.frame();
                 }
                 for d in &mut app.secondary { if d.awake { d.frame(); } }
@@ -1018,7 +1067,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 }
                 let t2 = std::time::Instant::now();
                 hang::mark(hang::FLUSH, 0, 0);
-                let _ = DwmFlush(); // pace to the compositor, one frame per refresh
+                if genie_busy && !crate::gfx::windows_11() {
+                    pace_genie_win10();
+                } else {
+                    let _ = DwmFlush(); // pace to the compositor, one frame per refresh
+                }
                 genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             }
         }

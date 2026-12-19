@@ -10,6 +10,7 @@ Each release on GitHub uses its section from this file as its notes.
 - Windows 10: menu bar and flyout icons (search, apps, Wi-Fi, the tray chevron) draw again. When Segoe Fluent Icons is missing, MacDock falls back to Segoe MDL2 Assets instead of letting GDI substitute a text font.
 - Windows 10: live window capture is no longer started (it has no borderless capture there) and the wallpaper is read directly instead of through PrintWindow, which could block the UI thread for seconds and hang the desktop. The dock and widget glass stay on the wallpaper frost.
 - A flyout that is deactivated while the click that opened it is still finishing no longer disappears at once; it stays while the pointer is on it or on the menu bar that opened it.
+- Windows 10: the genie minimize/restore animation is smooth again. There its GPU overlay stalled in Present and DwmFlush waited 20-30 ms per frame; the genie now uses the CPU raster path, is paced by the monitor refresh, and the dock skips its own frame work while the genie is running.
 
 ## [0.8.4] - 2026-12-17
 

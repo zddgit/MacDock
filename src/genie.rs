@@ -1063,9 +1063,12 @@ impl Genie {
         let area = area.grow(MARGIN_MAX); // room for the shadows
         if !self.gpu_tried {
             self.gpu_tried = true;
-            match Gpu::new() {
-                Ok(g) => self.gpu = Some(g),
-                Err(e) => log(&format!("GPU genie unavailable, using the CPU: {e}")),
+            // Windows 10 has no borderless DWM composition for this overlay: Present stalls for a vblank or two.
+            if crate::gfx::windows_11() {
+                match Gpu::new() {
+                    Ok(g) => self.gpu = Some(g),
+                    Err(e) => log(&format!("GPU genie unavailable, using the CPU: {e}")),
+                }
             }
         }
         if let Some(g) = self.gpu.as_mut() {
