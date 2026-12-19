@@ -1067,10 +1067,20 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 }
                 let t2 = std::time::Instant::now();
                 hang::mark(hang::FLUSH, 0, 0);
+                let mut pending_msg = MSG::default();
+                let pending = PeekMessageW(&mut pending_msg, HWND::default(), 0, 0, PM_NOREMOVE).as_bool();
                 if genie_busy && !crate::gfx::windows_11() {
                     pace_genie_win10();
-                } else {
-                    let _ = DwmFlush(); // pace to the compositor, one frame per refresh
+                } else if !pending {
+                    if crate::gfx::windows_11() {
+                        let _ = DwmFlush(); // pace to the compositor, one frame per refresh
+                    } else {
+                        // DwmFlush cannot be interrupted. A minimize-button click that arrives during it
+                        // reached the genie only after the window had already minimized (a visible flash).
+                        // On Windows 10 wait for a refresh or for queued input, whichever comes first.
+                        let ms = (refresh_period().as_secs_f64() * 1e3).round().max(1.0) as u32;
+                        let _ = MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    }
                 }
                 genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             }

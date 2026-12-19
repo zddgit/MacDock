@@ -759,6 +759,13 @@ pub fn bring_up(h: HWND) {
 
 pub fn activate(h: HWND) {
     restore(h);
+    activate_restored(h);
+}
+
+/// Brings a window that is already restored to the front. Calling [`restore`] again here would undo a
+/// maximized window: Windows keeps the pre-maximize rect, and a second SW_RESTORE while the first is still
+/// pending puts the window back into that normal placement.
+pub fn activate_restored(h: HWND) {
     unsafe {
         if SetForegroundWindow(h).as_bool() {
             raise(h);

@@ -61,7 +61,7 @@ pub fn restore_all(front: HWND, minimized: &[HWND]) {
             let _ = SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-    shell::activate(front);
+    shell::activate_restored(front);
 }
 
 /// What happens when the overlay is up (`Then` on start) or the motion is over (on done).
@@ -452,9 +452,14 @@ fn grab(r: RECT, max_w: i32) -> Option<Pixmap> {
         let out = match CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
             Ok(dib) => {
                 let old = SelectObject(mdc, dib);
-                SetStretchBltMode(mdc, HALFTONE);
-                let _ = SetBrushOrgEx(mdc, 0, 0, None);
-                let _ = StretchBlt(mdc, 0, 0, dw, dh, sdc, r.left, r.top, w, h, SRCCOPY);
+                if dw == w {
+                    // BitBlt skips the HALFTONE scaler: ~20 ms cheaper for a typical window.
+                    let _ = BitBlt(mdc, 0, 0, dw, dh, sdc, r.left, r.top, SRCCOPY);
+                } else {
+                    SetStretchBltMode(mdc, HALFTONE);
+                    let _ = SetBrushOrgEx(mdc, 0, 0, None);
+                    let _ = StretchBlt(mdc, 0, 0, dw, dh, sdc, r.left, r.top, w, h, SRCCOPY);
+                }
                 let _ = GdiFlush();
                 SelectObject(mdc, old);
                 let mut v = std::slice::from_raw_parts(bits as *const u8, (dw * dh * 4) as usize).to_vec();
@@ -687,6 +692,8 @@ static SHOW_ON_UP: AtomicIsize = AtomicIsize::new(0); // the overlay window hold
 static ARMED_FOR: AtomicIsize = AtomicIsize::new(0);
 static ARM_X: AtomicI32 = AtomicI32::new(0);
 static ARM_Y: AtomicI32 = AtomicI32::new(0);
+static RELEASED: AtomicU32 = AtomicU32::new(0);
+static PREPARING: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 fn hwnd_of(v: isize) -> HWND {
@@ -708,9 +715,21 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
         let ov = hwnd_of(OVERLAY.load(Ordering::Relaxed));
         if w.0 == WM_LBUTTONDOWN as usize {
+            RELEASED.store(0, Ordering::Relaxed);
             let _ = PostMessageW(ov, WM_HOOK_DOWN, WPARAM(ms.pt.x as u32 as usize), LPARAM(ms.pt.y as isize));
         } else if w.0 == WM_LBUTTONUP as usize {
-            let armed = ARMED_FOR.load(Ordering::Relaxed);
+            RELEASED.store(1, Ordering::Relaxed);
+            let mut armed = ARMED_FOR.load(Ordering::Relaxed);
+            // A quick click can release while the snapshot is still being taken. Hold the release here
+            // for a moment: the UI thread shows the finished snapshot before Windows processes the
+            // button-up that minimizes the window, so there is no bare frame in between.
+            if armed == 0 && PREPARING.load(Ordering::Relaxed) != 0 {
+                let start = Instant::now();
+                while PREPARING.load(Ordering::Relaxed) != 0 && start.elapsed() < Duration::from_millis(400) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                armed = ARMED_FOR.load(Ordering::Relaxed);
+            }
             if armed != 0 {
                 // released where it was pressed: the window is about to minimize, so put the snapshot up now
                 // instead of waiting for the (asynchronous) minimize event
@@ -1239,8 +1258,25 @@ impl Genie {
             if SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 == 0 || hit as isize != HTMINBUTTON {
                 return;
             }
-            self.capture(h, true);
-            let Some(s) = self.snaps.get(&(h.0 as isize)) else { return };
+            PREPARING.store(1, Ordering::Relaxed);
+            // The foreground snapshot is taken 300 ms after a window comes to the front and refreshed
+            // every 6 s. Reuse it when the window has not moved: the fresh grab costs 40-100 ms, and a
+            // click that is over before it finishes lets the window minimize for a frame first.
+            let key = h.0 as isize;
+            let reusable = self.snaps.get(&key).is_some_and(|s| {
+                s.at.elapsed() < Duration::from_secs(6)
+                    && window_rect(h).is_some_and(|r| {
+                        (r.left as f64, r.top as f64, (r.right - r.left) as f64, (r.bottom - r.top) as f64)
+                            == (s.rect.x, s.rect.y, s.rect.w, s.rect.h)
+                    })
+            });
+            if !reusable {
+                self.capture(h, true);
+            }
+            let Some(s) = self.snaps.get(&key) else {
+                PREPARING.store(0, Ordering::Relaxed);
+                return;
+            };
             let (img, rect) = (s.img.clone(), s.rect);
             self.ensure_surface(rect);
             self.draw(&img, rect, rect, 0.0);
@@ -1249,6 +1285,18 @@ impl Genie {
             ARM_Y.store(y, Ordering::Relaxed);
             SHOW_ON_UP.store(self.overlay().0 as isize, Ordering::Relaxed);
             ARMED_FOR.store(h.0 as isize, Ordering::Relaxed);
+            PREPARING.store(0, Ordering::Relaxed);
+            // A quick click can release before this capture finishes. The hook then saw no armed
+            // snapshot and could not put it up, so the window minimized alone and blinked. The
+            // frame is ready now: if the button went up on the minimize button meanwhile, show
+            // it at once. TIMER_DISARM hides it again if no minimize follows.
+            let up = RELEASED.load(Ordering::Relaxed) != 0;
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let got = GetCursorPos(&mut pt).is_ok();
+            if up && got && (pt.x - x).abs() < 12 && (pt.y - y).abs() < 12 {
+                let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
+                SetTimer(self.hwnd, TIMER_DISARM, 220, None);
+            }
         }
     }
 
@@ -1861,5 +1909,59 @@ mod bench {
             }
         }
         assert_eq!(&buf[(19 * w + 40) * 4..(19 * w + 40) * 4 + 4], &[0, 0, 0, 0]);
+    }
+
+    /// A window maximized before it minimizes must still be maximized after the real restore path brings it
+    /// back. Needs a desktop; cargo test --release restore_all_keeps_maximized -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn restore_all_keeps_maximized() {
+        use std::sync::mpsc;
+        unsafe extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(h, m, w, l) }
+        }
+        let (tx, rx) = mpsc::channel();
+        let th = std::thread::spawn(move || unsafe {
+            let hinst = GetModuleHandleW(None).unwrap();
+            let wc = WNDCLASSW { lpfnWndProc: Some(test_proc), hInstance: hinst.into(), lpszClassName: w!("MacDockRestoreStateTest"), ..Default::default() };
+            RegisterClassW(&wc);
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("MacDockRestoreStateTest"),
+                w!("MacDock restore state test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100, 100, 640, 480, HWND::default(), HMENU::default(), hinst, None,
+            )
+            .unwrap();
+            let _ = ShowWindow(h, SW_SHOWMAXIMIZED);
+            tx.send(h.0 as isize).unwrap();
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, HWND::default(), 0, 0).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        });
+        let h = HWND(rx.recv_timeout(Duration::from_secs(5)).expect("test window") as *mut _);
+        fn wait(mut want: impl FnMut() -> bool) {
+            let t = Instant::now();
+            while !want() && t.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(10)); }
+        }
+        wait(|| unsafe { IsZoomed(h).as_bool() });
+        assert!(unsafe { IsZoomed(h) }.as_bool(), "window did not maximize before minimizing");
+        unsafe { let _ = ShowWindow(h, SW_MINIMIZE); }
+        wait(|| unsafe { IsIconic(h).as_bool() });
+        assert!(unsafe { IsIconic(h) }.as_bool(), "window did not minimize");
+        restore_all(h, &[h]);
+        wait(|| unsafe { !IsIconic(h) }.as_bool());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!unsafe { IsIconic(h) }.as_bool(), "restore_all did not restore the window");
+        assert!(unsafe { IsZoomed(h) }.as_bool(), "restore_all lost the maximized state");
+        unsafe {
+            let tid = GetWindowThreadProcessId(h, None);
+            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        let _ = th.join();
     }
 }
