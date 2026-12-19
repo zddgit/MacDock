@@ -6,6 +6,8 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.5] - 2026-12-19
+
 ### Changed
 - Auto-hide follows the foreground window: the dock stays out while the desktop (or Show Desktop) is in front and slides away when an app comes forward. The screen edge still peeks it out over an app.
 
@@ -509,7 +511,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/GodrezJr2/MacDock/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.5...HEAD
+[0.8.5]: https://github.com/zddgit/MacDock/compare/22c6498d3637e7d3de081573e7df2db1c25d77f4...v0.8.5
 [0.8.4]: https://github.com/GodrezJr2/MacDock/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/GodrezJr2/MacDock/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/GodrezJr2/MacDock/compare/v0.8.1...v0.8.2
