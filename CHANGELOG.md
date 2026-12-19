@@ -6,6 +6,8 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.6] - 2026-12-19
+
 ### Fixed
 - Tray icons no longer turn into another program's icon. The scaled-icon cache keyed images by their memory address and a sparse sample of pixels; at 32x32 the sample was only the transparent left column, so a reused image buffer hit the previous program's cached icon. The cache now hashes every pixel.
 
@@ -514,7 +516,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.5...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.6...HEAD
+[0.8.6]: https://github.com/zddgit/MacDock/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/zddgit/MacDock/compare/22c6498d3637e7d3de081573e7df2db1c25d77f4...v0.8.5
 [0.8.4]: https://github.com/GodrezJr2/MacDock/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/GodrezJr2/MacDock/compare/v0.8.2...v0.8.3
