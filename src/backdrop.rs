@@ -464,6 +464,11 @@ pub struct Backdrop {
 
 impl Backdrop {
     pub fn new(notify: HWND, primary: bool) -> Option<Backdrop> {
+        // Windows 10 cannot capture without a border (SetIsBorderRequired is Windows 11 / 20348+), and its
+        // capture close has locked the desktop for seconds before. Use the wallpaper glass there, no worker.
+        if !crate::gfx::windows_11() {
+            return None;
+        }
         unsafe {
             if !GraphicsCaptureSession::IsSupported().ok()? {
                 return None;

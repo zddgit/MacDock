@@ -158,17 +158,7 @@ impl R {
 
 /// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
 fn rounded_corners() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-        let mut buf = [0u16; 16];
-        let mut len = (buf.len() * 2) as u32;
-        let r = unsafe {
-            RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
-        };
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        r.is_ok() && String::from_utf16_lossy(&buf[..n]).parse::<u32>().is_ok_and(|b| b >= 22000)
-    })
+    crate::gfx::windows_11()
 }
 
 /// The look of a window at `win` (screen pixels) the way DWM draws it: rounded corners on Windows 11 and a

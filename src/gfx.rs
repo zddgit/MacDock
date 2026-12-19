@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::ptr::null_mut;
 
 use tiny_skia::{IntSize, Path, PathBuilder, Pixmap, PixmapMut};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_READ, HWND, LPARAM, POINT, RECT, SIZE};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::Graphics::Gdi::*;
@@ -143,22 +143,40 @@ pub fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     p.finish()
 }
 
+/// Windows 11 is build 22000 on. Windows 10 has no borderless window capture and does not round corners.
+pub fn windows_11() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+        let mut buf = [0u16; 16];
+        let mut len = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
+        };
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        r.is_ok() && String::from_utf16_lossy(&buf[..n]).parse::<u32>().is_ok_and(|b| b >= 22000)
+    })
+}
+
 /// What the primary screen's desktop shows, "fill" fitted and shrunk hard to `fw` x `fh` (the shrink is the blur).
 pub fn wallpaper(fw: u32, fh: u32) -> Option<Pixmap> {
     wallpaper_on(None, fw, fh)
 }
 
 /// What the desktop shows on the monitor at `mon` (screen px; None = the primary one), fitted to `fw` x `fh`.
-/// The desktop window is rendered as it is on screen (PrintWindow), so every kind of background works: a picture,
-/// a slideshow, Spotlight, a solid colour, a different picture per monitor, or a live wallpaper app hosted under it.
-/// If that fails, the wallpaper file is read as before.
+/// On Windows 11 the desktop window is rendered as it is on screen (PrintWindow), so every kind of background works:
+/// a picture, a slideshow, Spotlight, a solid colour, a different picture per monitor, or a live wallpaper app
+/// hosted under it. Windows 10 reads the wallpaper file directly: PrintWindow on the desktop window can block the
+/// UI thread for seconds there, and live capture is not available.
 pub fn wallpaper_on(mon: Option<RECT>, fw: u32, fh: u32) -> Option<Pixmap> {
     let mon = mon.unwrap_or_else(|| crate::display::Display::primary().rect);
-    if let Some(p) = desktop_shot().and_then(|(src, at)| {
-        let r = RECT { left: mon.left - at.left, top: mon.top - at.top, right: mon.right - at.left, bottom: mon.bottom - at.top };
-        fill_from(&src, Some(r), fw, fh)
-    }) {
-        return Some(p);
+    if windows_11() {
+        if let Some(p) = desktop_shot().and_then(|(src, at)| {
+            let r = RECT { left: mon.left - at.left, top: mon.top - at.top, right: mon.right - at.left, bottom: mon.bottom - at.top };
+            fill_from(&src, Some(r), fw, fh)
+        }) {
+            return Some(p);
+        }
     }
     let path = spi_wallpaper()?;
     if path.is_empty() {

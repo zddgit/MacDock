@@ -21,6 +21,10 @@ pub const ACCENT4: (u8, u8, u8, u8) = (0x0A, 0x84, 0xFF, 0xFF);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_FLY_DATA: u32 = WM_APP + 30;
 const TIMER_TICK: usize = 1;
+/// After a deactivation we did not act on: look again whether the pointer has left the panel.
+const TIMER_FOCUS: usize = 2;
+/// A click that opens a panel can deactivate it in the middle of the click; do not take it away that fast.
+const DEACTIVATE_GRACE_MS: u64 = 300;
 /// how long a full-screen panel takes to zoom and fade in
 const STAGE_IN_MS: f32 = 240.0;
 /// a panel under the menu bar: fade and grow in, fade out
@@ -109,6 +113,8 @@ pub enum FlyEv {
     Char(char),
     Key(u32),
     Deactivated,
+    /// A short timer after a deactivation we kept the panel through.
+    CheckFocus,
     Tick,
     Data,
 }
@@ -620,6 +626,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_KEYDOWN => push(Ev::Fly(h.0 as isize, FlyEv::Key(wp.0 as u32))),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == 0 => push(Ev::Fly(h.0 as isize, FlyEv::Deactivated)),
+        WM_TIMER if wp.0 == TIMER_FOCUS => push(Ev::Fly(h.0 as isize, FlyEv::CheckFocus)),
         WM_TIMER => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
         // back from minimized (Alt+Tab, the taskbar): paint the layered surface again
         WM_SIZE if wp.0 as u32 == SIZE_RESTORED => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
@@ -737,6 +744,9 @@ impl Flyout {
         self.content.closing();
         self.anim_timer = false;
         unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_FOCUS);
+        }
+        unsafe {
             if !motion() || IsIconic(self.hwnd).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
                 return;
@@ -804,6 +814,38 @@ impl Flyout {
 
     fn frac(s: &Spot, p: (f32, f32)) -> f32 {
         ((p.0 - s.x) / s.w.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// The pointer is on the panel (including its shadow margin).
+    fn pointer_inside(&self) -> bool {
+        let mut p = windows::Win32::Foundation::POINT::default();
+        let mut r = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            if GetWindowRect(self.hwnd, &mut r).is_err() {
+                return false;
+            }
+        }
+        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    }
+
+    /// The pointer is on the menu bar (the window that opened this flyout). A deactivation there is
+    /// not a click elsewhere: the user is still choosing an item in that bar.
+    fn pointer_on_menu_bar(&self) -> bool {
+        let mut p = windows::Win32::Foundation::POINT::default();
+        let mut class = [0u16; 32];
+        unsafe {
+            if GetCursorPos(&mut p).is_err() {
+                return false;
+            }
+            let hit = WindowFromPoint(p);
+            if hit.0.is_null() {
+                return false;
+            }
+            let n = GetClassNameW(hit, &mut class).max(0) as usize;
+            // "MacDockMenuBar" is registered in menubar.rs.
+            String::from_utf16_lossy(&class[..n]) == "MacDockMenuBar"
+        }
     }
 
     /// Returns true when the flyout should close (and the Cmd to run after).
@@ -891,7 +933,39 @@ impl Flyout {
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::Deactivated => {
                 if !self.stay_open {
-                    cmd = Cmd::Close;
+                    // Windows sometimes deactivates a panel right after it opens, while the click that opened
+                    // it is still finishing. Keep it while the pointer is on it and until the grace is over.
+                    let early = self.born.elapsed() < std::time::Duration::from_millis(DEACTIVATE_GRACE_MS);
+                    if early || self.pointer_inside() || self.pointer_on_menu_bar() {
+                        unsafe {
+                            let _ = SetForegroundWindow(self.hwnd);
+                            let _ = SetTimer(self.hwnd, TIMER_FOCUS, 150, None);
+                        }
+                    } else {
+                        cmd = Cmd::Close;
+                    }
+                }
+            }
+            FlyEv::CheckFocus => {
+                if !self.stay_open {
+                    let fg = unsafe { GetForegroundWindow() };
+                    let early = self.born.elapsed() < std::time::Duration::from_millis(DEACTIVATE_GRACE_MS);
+                    if fg == self.hwnd {
+                        // the user clicked back into the panel: it is active again
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, TIMER_FOCUS);
+                        }
+                    } else if early || self.pointer_inside() || self.pointer_on_menu_bar() {
+                        unsafe {
+                            let _ = SetForegroundWindow(self.hwnd);
+                            let _ = SetTimer(self.hwnd, TIMER_FOCUS, 150, None);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, TIMER_FOCUS);
+                        }
+                        cmd = Cmd::Close;
+                    }
                 }
             }
             FlyEv::Tick => self.content.tick(),
