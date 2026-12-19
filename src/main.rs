@@ -740,7 +740,8 @@ fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&cls[..n])
 }
 
-fn is_desktop(h: HWND) -> bool {
+/// The desktop (and Show Desktop) window: no app is in front.
+pub(crate) fn is_desktop(h: HWND) -> bool {
     matches!(class_of(h).as_str(), "Progman" | "WorkerW")
 }
 

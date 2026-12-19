@@ -6,6 +6,9 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+### Changed
+- Auto-hide follows the foreground window: the dock stays out while the desktop (or Show Desktop) is in front and slides away when an app comes forward. The screen edge still peeks it out over an app.
+
 ### Fixed
 - Windows 10: menu bar and flyout icons (search, apps, Wi-Fi, the tray chevron) draw again. When Segoe Fluent Icons is missing, MacDock falls back to Segoe MDL2 Assets instead of letting GDI substitute a text font.
 - Windows 10: live window capture is no longer started (it has no borderless capture there) and the wallpaper is read directly instead of through PrintWindow, which could block the UI thread for seconds and hang the desktop. The dock and widget glass stay on the wallpaper frost.

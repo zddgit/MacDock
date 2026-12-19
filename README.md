@@ -65,7 +65,7 @@ Same laptop, same wallpaper, a minute apart.
 - Running dots, hover labels and red **unread badges**
 - Drag to reorder, drag out to remove, right-click for windows, Keep in Dock, Show in Explorer and Quit
 - **Dock position**: Left, Bottom or Right (Settings → Dock → Dock position screen, `DockPosition`). A side dock stacks its icons vertically and magnifies them toward the screen, and it sits on the monitor at that edge of the desktop, not on every screen. The menu bar stays on top. The wireless-battery tile is a wide chip on the bottom and one square icon on a side dock
-- **Auto-hide**, and icons shrink once the dock reaches the screen edges. The dock slides off whichever edge it sits on
+- **Auto-hide** follows the foreground window: the dock stays up while the desktop is in front and slides away when an app comes forward. Reaching the screen edge still peeks it out. Icons shrink once the dock reaches the screen edges, and the dock slides off whichever edge it sits on
 - Icons sit on macOS-style squircle tiles; right-click → **Change Icon…** picks your own image
 - **Drop files** on an app icon to open them with it, or on the Trash to recycle them
 - **Recent apps** (the last 3 you quit) after a divider, and a **Downloads stack** next to the Trash

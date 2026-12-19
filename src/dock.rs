@@ -480,6 +480,18 @@ fn now_secs(t: Instant, base: Instant) -> f64 {
     t.saturating_duration_since(base).as_secs_f64()
 }
 
+/// With auto-hide on, the plate comes out while no app is in front (the desktop), while the pointer
+/// peeks it out, or during the leave delay. Otherwise it stays in.
+fn auto_hide_show(desktop: bool, peeking: bool, since_near: f64, hide_delay_ms: f64) -> bool {
+    desktop || peeking || since_near < hide_delay_ms / 1000.0
+}
+
+/// The auto-hidden dock may rest at its hidden end only while an app is in front, the pointer is not
+/// peeking, and the leave delay has passed. On the desktop it stays out instead of sleeping off screen.
+fn auto_hide_rests_hidden(desktop: bool, peeking: bool, since_near: f64) -> bool {
+    !desktop && !peeking && since_near >= 0.35
+}
+
 // ------------------------------------------------------------------ the dock
 
 pub struct Dock {
@@ -567,6 +579,14 @@ pub struct Dock {
     dl_dir: Option<String>,
     dl_icon: Option<Rc<Pixmap>>,
     trash_icon: Option<Rc<Pixmap>>,
+}
+
+/// No app is in front: the desktop (or Show Desktop) has the foreground, or a window of ours does
+/// (menus and Settings must not put the dock away). Auto-hide shows the dock in the first case and
+/// lets it slide out in the second.
+fn desktop_in_front() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    fg.0.is_null() || crate::is_desktop(fg) || shell::window_pid(fg) == std::process::id()
 }
 
 impl Dock {
@@ -2344,13 +2364,16 @@ impl Dock {
         let kh = self.cfg.ease(dt, 13.0, self.cfg.hide_speed);
         // up over a full-screen app, the dock slides away again like an auto-hiding one, whatever the setting
         let slides = self.cfg.auto_hide || self.fullscreen;
+        let desktop = !self.fullscreen && desktop_in_front();
+        let peeking_now = now < self.peek_until && !self.fullscreen;
         let mut show = true;
         if slides {
             if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || previews_open() {
                 self.last_near = now;
             }
             // linger a moment after the pointer leaves, like macOS
-            show = (now < self.peek_until && !self.fullscreen) || now_secs(now, self.last_near) < self.cfg.hide_delay_ms / 1000.0;
+            // With no app in front the dock stays out; otherwise the pointer at the edge peeks it out.
+            show = auto_hide_show(desktop, peeking_now, now_secs(now, self.last_near), self.cfg.hide_delay_ms);
             self.hide = approach(self.hide, if show { 0.0 } else { 1.0 }, kh);
         } else {
             self.hide = approach(self.hide, 0.0, kh);
@@ -2532,7 +2555,7 @@ impl Dock {
         }
         // nothing moving and the pointer is away: stop ticking until something wakes us
         let peeking = now < self.peek_until && !self.fullscreen;
-        let hide_target = if slides && !peeking && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
+        let hide_target = if slides && auto_hide_rests_hidden(desktop, peeking, now_secs(now, self.last_near)) { 1.0 } else { 0.0 };
         if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
         }
@@ -3080,6 +3103,11 @@ impl Dock {
             self.last_app = h;
             self.update_badges();
         }
+        // An auto-hiding dock follows the desktop: it comes out when no app is in front and slides away
+        // when one is. This event is the only way to wake a dock that is asleep with its plate off screen.
+        if self.cfg.auto_hide {
+            self.wake();
+        }
     }
 
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
@@ -3394,6 +3422,29 @@ mod ring_tests {
         assert_eq!(ring, [3, 1, 4]);
         update_ring(&mut ring, &[]);
         assert!(ring.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod auto_hide_tests {
+    use super::{auto_hide_rests_hidden, auto_hide_show};
+
+    #[test]
+    fn the_desktop_keeps_an_auto_hiding_dock_out() {
+        assert!(auto_hide_show(true, false, 10.0, 350.0));
+        assert!(!auto_hide_rests_hidden(true, false, 10.0));
+        // an app in front hides it again once the leave delay has passed, even without a new pointer move
+        assert!(!auto_hide_show(false, false, 10.0, 350.0));
+        assert!(auto_hide_rests_hidden(false, false, 10.0));
+    }
+
+    #[test]
+    fn peeking_and_the_leave_delay_still_bring_the_dock_up_over_an_app() {
+        assert!(auto_hide_show(false, true, 10.0, 350.0));
+        assert!(auto_hide_show(false, false, 0.1, 350.0));
+        assert!(!auto_hide_show(false, false, 0.1, 0.0)); // zero delay: only the peek or desktop keeps it out
+        assert!(!auto_hide_rests_hidden(false, true, 10.0));
+        assert!(!auto_hide_rests_hidden(false, false, 0.1));
     }
 }
 
