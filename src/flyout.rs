@@ -139,20 +139,22 @@ pub enum Cmd {
 }
 
 thread_local! {
-    /// Images already scaled to a size, keyed by the source's address, a sample of its pixels and the size:
+    /// Images already scaled to a size, keyed by a hash of the source's pixels and the size:
     /// a full-screen Launchpad draws 35 icons a frame and scaling them each time was most of a frame.
-    static SCALED: std::cell::RefCell<std::collections::HashMap<(usize, u64, u32, u32), std::rc::Rc<Pixmap>>> = Default::default();
+    static SCALED: std::cell::RefCell<std::collections::HashMap<(u64, u32, u32), std::rc::Rc<Pixmap>>> = Default::default();
 }
 
 fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
     let d = img.data();
-    // the address alone could be reused by another image after this one is dropped
-    let mut sample = (img.width() as u64) << 32 | img.height() as u64;
-    let step = (d.len() / 4 / 32).max(1) * 4;
-    for i in (0..d.len().saturating_sub(3)).step_by(step) {
-        sample = sample.rotate_left(7) ^ u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as u64;
+    // The address is not an identity: the allocator gives a dropped icon's buffer to the next one.
+    // Hash every pixel; sampling the leftmost column (what the old every-32nd-pixel step did at
+    // 32x32) matched transparent icons from different programs.
+    let mut hash = 0xcbf29ce484222325u64 ^ ((img.width() as u64) << 32) ^ img.height() as u64;
+    for px in d.chunks_exact(4) {
+        hash ^= u32::from_le_bytes([px[0], px[1], px[2], px[3]]) as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    let key = (d.as_ptr() as usize, sample, dw, dh);
+    let key = (hash, dw, dh);
     if let Some(p) = SCALED.with(|m| m.borrow().get(&key).cloned()) {
         return Some(p);
     }
@@ -169,6 +171,32 @@ fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
         m.insert(key, small.clone());
     });
     Some(small)
+}
+
+#[cfg(test)]
+mod scaled_cache_tests {
+    use super::*;
+
+    fn dot(pm: &mut Pixmap, x: usize, y: usize) {
+        let i = (y * pm.width() as usize + x) * 4;
+        let d = pm.data_mut();
+        d[i] = 0xFF;
+        d[i + 1] = 0xFF;
+        d[i + 2] = 0xFF;
+        d[i + 3] = 0xFF;
+    }
+
+    #[test]
+    fn a_reused_buffer_does_not_show_the_previous_icon() {
+        SCALED.with(|m| m.borrow_mut().clear());
+        let mut a = Pixmap::new(32, 32).unwrap();
+        dot(&mut a, 16, 16);
+        let old = scaled(&a, 30, 30).unwrap();
+        // Same buffer, new picture; the leftmost column (the old sample) is still transparent.
+        dot(&mut a, 8, 8);
+        let new = scaled(&a, 30, 30).unwrap();
+        assert_ne!(old.data(), new.data(), "a new picture in the same buffer got the cached scaled old one");
+    }
 }
 
 /// Drawing context, in DIPs relative to the panel's content box.

@@ -6,6 +6,9 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+### Fixed
+- Tray icons no longer turn into another program's icon. The scaled-icon cache keyed images by their memory address and a sparse sample of pixels; at 32x32 the sample was only the transparent left column, so a reused image buffer hit the previous program's cached icon. The cache now hashes every pixel.
+
 ## [0.8.5] - 2026-12-19
 
 ### Changed
