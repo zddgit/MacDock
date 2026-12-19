@@ -410,7 +410,37 @@ pub fn ui_face() -> &'static str {
         i => &interface_fonts()[i],
     }
 }
-pub const ICONS: &str = "Segoe Fluent Icons";
+
+/// Whether Windows has a font family with this exact name. The probe filters by face name
+/// instead of enumerating every family: this machine has thousands of user fonts.
+fn has_font_family(name: &str) -> bool {
+    unsafe extern "system" fn found(_: *const LOGFONTW, _: *const TEXTMETRICW, _: u32, data: LPARAM) -> i32 {
+        *(data.0 as *mut bool) = true;
+        0
+    }
+    let mut lf = LOGFONTW::default();
+    lf.lfCharSet = DEFAULT_CHARSET;
+    let w = wide(name);
+    let n = w.len().min(lf.lfFaceName.len());
+    lf.lfFaceName[..n].copy_from_slice(&w[..n]);
+    let mut yes = false;
+    unsafe {
+        let dc = GetDC(HWND::default());
+        if !dc.0.is_null() {
+            EnumFontFamiliesExW(dc, &lf, Some(found), LPARAM(&mut yes as *mut bool as isize), 0);
+            ReleaseDC(HWND::default(), dc);
+        }
+    }
+    yes
+}
+
+/// The private-use font behind menu-bar and flyout icons. Windows 11 ships Segoe Fluent
+/// Icons; Windows 10 only has Segoe MDL2 Assets, with the same code points. Without the
+/// fallback GDI substitutes a text font and draws blank or unrelated Han glyphs.
+pub fn icon_face() -> &'static str {
+    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *FACE.get_or_init(|| if has_font_family("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" })
+}
 
 /// Measure text in pixels without rasterizing it.
 /// Text is drawn and measured over and over with the same strings (every frame of an animation, every
@@ -1163,6 +1193,20 @@ mod tests {
         assert_eq!((back.width(), back.height()), (w, h));
         assert_eq!(back.data(), &px[..]);
     }
+
+    /// Windows 10 only has Segoe MDL2 Assets, so the fallback has to be chosen and the
+    /// menu-bar glyphs have to rasterize instead of coming out blank or as a Han glyph.
+    #[test]
+    fn icon_face_is_installed_and_draws_the_menu_bar_glyphs() {
+        let face = icon_face();
+        assert!(has_font_family(face), "{face} is not installed");
+        let f = Font { face, px: 24, weight: 400 };
+        for g in ['\u{E70E}', '\u{E721}', '\u{F0E2}', '\u{E839}'] {
+            let pm = text_ex(&g.to_string(), f, (255, 255, 255)).unwrap_or_else(|| panic!("no glyph for U+{:04X}", g as u32));
+            assert!(pm.data().iter().any(|&b| b != 0), "U+{:04X} drew nothing", g as u32);
+        }
+    }
+
 }
 
 /// macOS 26 "Liquid Glass" body for a rounded rect at device px (`x`, `y`, `w`, `h`, corner `r`): the wallpaper

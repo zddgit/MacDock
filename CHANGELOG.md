@@ -6,6 +6,9 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+### Fixed
+- Windows 10: menu bar and flyout icons (search, apps, Wi-Fi, the tray chevron) draw again. When Segoe Fluent Icons is missing, MacDock falls back to Segoe MDL2 Assets instead of letting GDI substitute a text font.
+
 ## [0.8.4] - 2026-12-17
 
 ### Added

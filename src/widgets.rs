@@ -471,7 +471,7 @@ impl Widgets {
     }
 
     fn glyph(&self, pm: &mut Pixmap, g: char, dip: f32, c: Rgb, a: u8, cx: f32, cy: f32) {
-        let f = Font { face: gfx::ICONS, px: (dip * self.u()).round() as i32, weight: 400 };
+        let f = Font { face: gfx::icon_face(), px: (dip * self.u()).round() as i32, weight: 400 };
         let Some(t) = gfx::text_ex(&g.to_string(), f, c) else { return };
         let p = PixmapPaint { opacity: a as f32 / 255.0, ..Default::default() };
         let (x, y) = (cx - t.width() as f32 / 2.0, cy - t.height() as f32 / 2.0);
