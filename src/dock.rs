@@ -1032,7 +1032,7 @@ impl Dock {
         }
     }
 
-    /// Show the dock for a moment even when hidden: a genie aiming at it, an app asking for attention.
+    /// Show the dock for a moment even when hidden: an app asking for attention.
     pub fn peek(&mut self, seconds: f64) {
         // not over a full-screen app: there only the pointer on the bottom edge brings the dock up
         if !self.cfg.auto_hide || self.fullscreen {
@@ -1888,7 +1888,8 @@ impl Dock {
 
     /// Screen rect (DIPs) of the dock icon that owns a window, for the genie to aim at.
     pub fn icon_rect_for(&mut self, hwnd: HWND) -> (f64, f64, f64, f64) {
-        self.peek(1.4); // a hidden dock slides up to catch the window
+        // No peek here: an auto-hiding dock follows the desktop now. Peeking on every minimize made it
+        // pop up over the app that came forward, slide away, and come back out again on the desktop.
         let b = self.b();
         match self.items.iter().find(|i| !i.leaving && i.wins.iter().any(|w| w.hwnd == hwnd)) {
             Some(it) => self.icon_screen(it.x, it.size),
