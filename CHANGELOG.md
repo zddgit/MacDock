@@ -6,6 +6,8 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.7] - 2026-12-20
+
 ### Fixed
 - Clicking a tray icon no longer stutters the cursor. Closing the tray flyout broadcast the taskbar-created message to 189 windows and repainted the menu bar before the click finished (~20 ms in the click handler), and a full screenshot was grabbed 300 ms after every foreground change and again every 6 s (40-100 ms each). The broadcast and repaint now happen after the click, and windows are only captured while a minimize button is held or right before the dock minimizes them.
 - The rest of the tray-click stall: the menu bar resolved the foreground app's name and the dock resolved a newly running app's name and icon on the UI thread, and the shell's AppsFolder display-name bind plus icon extraction take tens of milliseconds (up to ~56 ms for the bar and ~60 ms for the dock). Both now show a cheap provisional name/icon at once and resolve the real ones on a worker thread, posting a refresh to swap them in, so the cursor never waits on the shell.
@@ -521,6 +523,7 @@ attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-F
 AI usage flyouts) for Windows 11, written in Rust.
 
 [Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.6...HEAD
+[0.8.7]: https://github.com/zddgit/MacDock/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/zddgit/MacDock/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/zddgit/MacDock/compare/22c6498d3637e7d3de081573e7df2db1c25d77f4...v0.8.5
 [0.8.4]: https://github.com/GodrezJr2/MacDock/compare/v0.8.3...v0.8.4
