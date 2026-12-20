@@ -1,6 +1,6 @@
 [package]
 name = "macdock"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2021"
 description = "A macOS-style dock and menu bar for Windows 11"
 license = "MIT"

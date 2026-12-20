@@ -136,6 +136,8 @@ struct App {
     win: Option<flyout::Flyout>,
     /// the window in win is Edit Widgets, not Settings
     win_widgets: bool,
+    /// Windows 10: the tray chevron has Explorer's own hidden-icons pane open
+    native_tray: bool,
     fullscreen: bool,
     /// the full-screen window found at the last look (see fullscreen_window)
     fs_window: Option<isize>,
@@ -260,6 +262,10 @@ impl App {
     }
 
     fn close_flyout(&mut self) {
+        if self.native_tray {
+            self.native_tray = false;
+            tray::close_hidden_icons();
+        }
         if let Some(mut f) = self.fly.take() {
             f.close();
         }
@@ -270,6 +276,10 @@ impl App {
 
     /// Open a menu bar extra under the item ending at `right_px`, or close it if it is the one open.
     fn toggle_flyout(&mut self, kind: menubar::Extra, right_px: i32) {
+        if kind == menubar::Extra::Tray && !crate::gfx::windows_11() {
+            self.toggle_native_tray(right_px);
+            return;
+        }
         let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
         self.close_flyout();
         if same {
@@ -290,6 +300,27 @@ impl App {
         b.set_open_extra(Some(kind));
         let top = b.bottom_px() + if kind.centred() { (40.0 * b.dpi()) as i32 } else { 0 };
         self.fly = Some(flyout::Flyout::open(kind, content, right_px, top, b.dpi()));
+    }
+
+    /// Windows 10 has a native hidden-icons pane. Its chevron button opens the real notification-area
+    /// overflow even while Explorer's taskbar is hidden, so use that instead of our tray-host flyout.
+    fn toggle_native_tray(&mut self, right_px: i32) {
+        if tray::hidden_icons_open() {
+            self.close_flyout();
+            tray::close_hidden_icons(); // the pane may have been opened outside our chevron
+            return;
+        }
+        self.close_flyout();
+        let centre = self.bar.as_ref()
+            .and_then(|b| b.extra_span(menubar::Extra::Tray))
+            .map_or(right_px - 20, |(l, r)| (l + r) / 2);
+        let top = self.bar.as_ref().map_or(30, |b| b.bottom_px());
+        if tray::open_hidden_icons(centre, top) {
+            self.native_tray = true;
+            if let Some(b) = self.bar.as_mut() {
+                b.set_open_extra(Some(menubar::Extra::Tray));
+            }
+        }
     }
 
     /// The Settings panel, centred near the top of the screen. It stays up until closed with Esc or a click
@@ -565,14 +596,32 @@ impl App {
                 if let Some(a) = action { return self.act(a, source); }
             }
             Ev::Foreground(h) => {
+                let fg = HWND(h as *mut _);
+                // Explorer's own hidden-icons pane is our tray flyout on Windows 10. It lives in the
+                // shell process, so unlike our flyout its foreground event reaches us; ignore it while
+                // the pane is up or the menu bar would switch to "File Explorer" underneath it.
+                if self.native_tray
+                    && tray::hidden_icons_open()
+                    && (tray::is_hidden_icons_window(fg) || shell::window_pid(fg) == self.explorer_pid.unwrap_or(0))
+                {
+                    return true;
+                }
                 // another window came to the front: a full-screen app arrived or was left. The refresh timer
                 // asks too, but only every 3 s while the dock is away
                 self.update_fullscreen();
-                for d in &mut self.secondary { d.on_foreground(HWND(h as *mut _)); }
-                self.keep_over_desktop(HWND(h as *mut _));
-                self.dock.on_foreground(HWND(h as *mut _));
+                for d in &mut self.secondary { d.on_foreground(fg); }
+                self.keep_over_desktop(fg);
+                self.dock.on_foreground(fg);
                 if let Some(b) = self.bar.as_mut() {
-                    b.on_foreground(HWND(h as *mut _));
+                    b.on_foreground(fg);
+                }
+                if self.native_tray
+                    && (!tray::hidden_icons_open() || shell::window_pid(fg) != self.explorer_pid.unwrap_or(0))
+                {
+                    self.native_tray = false;
+                    if let Some(b) = self.bar.as_mut() {
+                        b.set_open_extra(None);
+                    }
                 }
             }
             Ev::MinimizeStart(h) => {
@@ -674,7 +723,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, started: [false; 4] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, native_tray: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, started: [false; 4] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -957,7 +1006,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let want_widgets = cfg.desktop_widgets;
     let want_switcher = cfg.app_switcher;
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, native_tray: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)

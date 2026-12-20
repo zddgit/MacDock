@@ -372,6 +372,66 @@ pub fn send_mouse(ic: &Icon, mouse_msg: u32) {
     }
 }
 
+fn hidden_icons_pane() -> Option<HWND> {
+    unsafe {
+        let h = FindWindowW(w!("NotifyIconOverflowWindow"), None).ok()?;
+        IsWindowVisible(h).as_bool().then_some(h)
+    }
+}
+
+/// Explorer's hidden-icons button on the Windows 10 tray. The taskbar may be hidden; the button still
+/// takes BM_CLICK and opens the same overflow pane as Win+B.
+fn hidden_icons_button() -> Option<HWND> {
+    unsafe {
+        let (tray, _) = crate::taskbar::explorer_taskbar()?;
+        let notify = FindWindowExW(tray, None, w!("TrayNotifyWnd"), None).ok()?;
+        FindWindowExW(notify, None, w!("Button"), None).ok()
+    }
+}
+
+fn hidden_icons_place(anchor_center: i32, width: i32, screen_w: i32) -> i32 {
+    (anchor_center - width / 2).clamp(0, (screen_w - width).max(0))
+}
+
+pub fn hidden_icons_open() -> bool {
+    hidden_icons_pane().is_some()
+}
+
+/// Is this window Explorer's Windows 10 notification-area overflow pane?
+pub fn is_hidden_icons_window(h: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    n > 0 && String::from_utf16_lossy(&buf[..n]) == "NotifyIconOverflowWindow"
+}
+
+pub fn close_hidden_icons() {
+    if let Some(pane) = hidden_icons_pane() {
+        unsafe { let _ = PostMessageW(pane, WM_CLOSE, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+/// Windows 10: open Explorer's own hidden-icons pane under our menu bar chevron. Windows 11 has no
+/// classic pane (its tray is XAML and has no Button child), so only Windows 10 calls this.
+pub fn open_hidden_icons(anchor_center: i32, top: i32) -> bool {
+    let Some(button) = hidden_icons_button() else { return false };
+    unsafe {
+        let _ = SendMessageTimeoutW(button, BM_CLICK, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 500, None);
+    }
+    let Some(pane) = hidden_icons_pane() else { return false };
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(pane, &mut r).is_ok() {
+            let x = hidden_icons_place(anchor_center, r.right - r.left, GetSystemMetrics(SM_CXSCREEN));
+            let _ = SetWindowPos(pane, HWND_TOPMOST, x, top + 6, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // Explorer's button opens the pane without always handing it the foreground, so the pane
+        // would stay open when an outside click comes in. Our click is the last input; take focus
+        // for the pane here.
+        let _ = SetForegroundWindow(pane);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +474,12 @@ mod tests {
         assert!(!super::told(Some("livelywpf.exe")));
         assert!(super::told(Some(r"C:\Program Files\Steam\steam.exe")));
         assert!(super::told(None));
+    }
+
+    #[test]
+    fn hidden_icons_sit_under_the_chevron_and_clamp_to_the_screen() {
+        assert_eq!(hidden_icons_place(3342, 180, 3840), 3252);
+        assert_eq!(hidden_icons_place(10, 180, 3840), 0);
+        assert_eq!(hidden_icons_place(3839, 180, 3840), 3660);
     }
 }

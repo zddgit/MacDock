@@ -6,6 +6,11 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.8] - 2026-12-20
+
+### Changed
+- Windows 10: the menu bar chevron now opens Windows' own hidden-icons pane (the same pane Muelle uses) and puts it under the chevron. It is the classic notification area that already has every tray icon, so MacDock no longer re-registers them and the icon-swapping and click stutter of the hosted tray flyout are gone. Windows 11 keeps the existing tray flyout.
+
 ## [0.8.7] - 2026-12-20
 
 ### Fixed
@@ -522,7 +527,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.6...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.8...HEAD
+[0.8.8]: https://github.com/zddgit/MacDock/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/zddgit/MacDock/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/zddgit/MacDock/compare/v0.8.5...v0.8.6
 [0.8.5]: https://github.com/zddgit/MacDock/compare/22c6498d3637e7d3de081573e7df2db1c25d77f4...v0.8.5

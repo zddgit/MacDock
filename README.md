@@ -259,7 +259,7 @@ Settings live in `%APPDATA%\MacDock\config.json`, created on first run.
 | `IconTiles` | `true` | Put every icon on a squircle tile |
 | `Badges` | `true` | Red unread badges |
 | `MenuBar` | `true` | Show the menu bar |
-| `TrayIcons` | `true` | Host notification-area icons behind the `^` item |
+| `TrayIcons` | `true` | Host notification-area icons behind the `^` item (Windows 10 opens its own hidden-icons pane instead) |
 | `HideTaskbar` | `true` | Hide the Windows taskbar while MacDock runs |
 | `DesktopWidgets` | `true` | Clock, date, battery and system widgets on the desktop |
 | `DownloadsStack` | `true` | Downloads folder item next to the Trash |
@@ -326,7 +326,7 @@ are read off the UI thread, and a sleeping NVIDIA GPU is left asleep instead of 
 - Built and tested on one machine: a Windows 11 laptop at 2560×1600, 125% scale, with an NVIDIA GPU.
   Other setups may show rough edges; issues are welcome.
 - The menu bar lives on the primary monitor. A bottom dock appears on the other monitors when **Bottom dock on every monitor** is on. A left dock is only on the leftmost monitor, and a right dock only on the rightmost. Other monitors have no taskbar while MacDock runs.
-- While the `^` tray flyout is open, a WinUI 3 app started at that moment can fail to start, because the
+- On Windows 11, while the `^` tray flyout is open, a WinUI 3 app started at that moment can fail to start, because the
   tray host registers its own `Shell_TrayWnd`. The host only runs while that flyout is open.
 - GPU power needs an NVIDIA GPU; without one the breakdown shows CPU and the rest.
 
