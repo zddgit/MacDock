@@ -4,7 +4,7 @@
 //! pushed each frame (UpdateLayeredWindow with a source point), so the cost follows what is on screen.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -703,6 +703,8 @@ static ARM_Y: AtomicI32 = AtomicI32::new(0);
 static RELEASED: AtomicU32 = AtomicU32::new(0);
 static PREPARING: AtomicU32 = AtomicU32::new(0);
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static CORNER_FOR: AtomicIsize = AtomicIsize::new(0);
+static CORNER_WATCH: AtomicU64 = AtomicU64::new(0);
 
 fn hwnd_of(v: isize) -> HWND {
     HWND(v as *mut _)
@@ -724,6 +726,7 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         let ov = hwnd_of(OVERLAY.load(Ordering::Relaxed));
         if w.0 == WM_LBUTTONDOWN as usize {
             RELEASED.store(0, Ordering::Relaxed);
+            CORNER_FOR.store(0, Ordering::Relaxed);
             let _ = PostMessageW(ov, WM_HOOK_DOWN, WPARAM(ms.pt.x as u32 as usize), LPARAM(ms.pt.y as isize));
         } else if w.0 == WM_LBUTTONUP as usize {
             RELEASED.store(1, Ordering::Relaxed);
@@ -739,17 +742,54 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                 armed = ARMED_FOR.load(Ordering::Relaxed);
             }
             if armed != 0 {
-                // released where it was pressed: the window is about to minimize, so put the snapshot up now
-                // instead of waiting for the (asynchronous) minimize event
+                // Released where it was pressed. A system minimize button holds the capture: put the
+                // snapshot up now, before the asynchronous minimize event. SHOW_ON_UP is zero for a
+                // client-area caption click; the corner watcher shows that frame on the first iconic poll.
                 let near = (ms.pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12 && (ms.pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12;
                 if near && holds_capture(hwnd_of(armed)) {
-                    let _ = ShowWindowAsync(hwnd_of(SHOW_ON_UP.load(Ordering::Relaxed)), SW_SHOWNOACTIVATE);
+                    let show = hwnd_of(SHOW_ON_UP.load(Ordering::Relaxed));
+                    if !show.0.is_null() {
+                        let _ = ShowWindowAsync(show, SW_SHOWNOACTIVATE);
+                    }
                 }
                 let _ = PostMessageW(ov, WM_HOOK_UP, WPARAM(0), LPARAM(0));
+            }
+            let corner = CORNER_FOR.swap(0, Ordering::Relaxed);
+            if corner != 0
+                && (ms.pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12
+                && (ms.pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12
+            {
+                watch_corner_minimize(corner);
             }
         }
     }
     CallNextHookEx(None, code, w, l)
+}
+
+/// A custom title bar draws its own minimize button in the client area, so the hook cannot tell that
+/// the release will minimize before Windows handles it. The snapshot is already drawn: show it as soon
+/// as the window turns iconic, before the next composited frame. A Close or Maximize click never makes
+/// the window iconic, so nothing is shown for it.
+fn watch_corner_minimize(h: isize) {
+    let generation = CORNER_WATCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let _ = std::thread::Builder::new().name("genie-corner".into()).spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(120) {
+            if CORNER_WATCH.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            unsafe {
+                if !IsWindow(hwnd_of(h)).as_bool() {
+                    return;
+                }
+                if IsIconic(hwnd_of(h)).as_bool() {
+                    let _ = ShowWindowAsync(hwnd_of(OVERLAY.load(Ordering::Relaxed)), SW_SHOWNOACTIVATE);
+                    return;
+                }
+            }
+            std::hint::spin_loop();
+        }
+    });
 }
 
 fn start_mouse_hook() {
@@ -1248,13 +1288,6 @@ impl Genie {
             if !reusable {
                 self.capture(h);
             }
-            if !minimize {
-                // A custom title bar draws its own minimize button. It is in the client area, so the
-                // button gives no WM_NCHITTEST signal; keep the frame for the minimize event that
-                // this click is about to cause instead of arming and showing it on release.
-                PREPARING.store(0, Ordering::Relaxed);
-                return;
-            }
             let Some(s) = self.snaps.get(&key) else {
                 PREPARING.store(0, Ordering::Relaxed);
                 return;
@@ -1265,7 +1298,14 @@ impl Genie {
             self.armed = Some((h.0 as isize, img, rect));
             ARM_X.store(x, Ordering::Relaxed);
             ARM_Y.store(y, Ordering::Relaxed);
-            SHOW_ON_UP.store(self.overlay().0 as isize, Ordering::Relaxed);
+            if minimize {
+                SHOW_ON_UP.store(self.overlay().0 as isize, Ordering::Relaxed);
+            } else {
+                // Client-area caption corner: do not show on release. The hook asks the watcher
+                // above to show the frame the moment the window becomes iconic.
+                CORNER_FOR.store(h.0 as isize, Ordering::Relaxed);
+                SHOW_ON_UP.store(0, Ordering::Relaxed);
+            }
             ARMED_FOR.store(h.0 as isize, Ordering::Relaxed);
             PREPARING.store(0, Ordering::Relaxed);
             // A quick click can release before this capture finishes. The hook then saw no armed
@@ -1275,7 +1315,7 @@ impl Genie {
             let up = RELEASED.load(Ordering::Relaxed) != 0;
             let mut pt = windows::Win32::Foundation::POINT::default();
             let got = GetCursorPos(&mut pt).is_ok();
-            if up && got && (pt.x - x).abs() < 12 && (pt.y - y).abs() < 12 {
+            if minimize && up && got && (pt.x - x).abs() < 12 && (pt.y - y).abs() < 12 {
                 let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
                 SetTimer(self.hwnd, TIMER_DISARM, 220, None);
             }

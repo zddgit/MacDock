@@ -8,6 +8,7 @@ Each release on GitHub uses its section from this file as its notes.
 
 ### Fixed
 - Windows: apps that draw their own title bar now get the genie minimize animation too. Their minimize button answers WM_NCHITTEST as client area, so the check for the system minimize button never took a snapshot; MacDock now treats a click in the top-right caption corner as a possible minimize and keeps that snapshot for the event.
+- Windows: custom title bar apps no longer flash their bare minimize frame before the genie. The prepared snapshot is now shown as soon as the window turns iconic instead of waiting for the asynchronous minimize event.
 
 ## [0.8.9] - 2026-12-20
 
