@@ -39,6 +39,8 @@ const TIMER_DISPLAY: usize = 2;
 const TIMER_WALLPAPER: usize = 3;
 /// the solid-menu-bar crossfade (about 150 ms of 16 ms steps)
 const TIMER_SOLID: usize = 4;
+/// repaint after the click that closed a flyout has been handled
+const TIMER_RENDER: usize = 5;
 const SOLID_STEP: f32 = 16.0 / 150.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -738,6 +740,9 @@ impl MenuBar {
                 self.load_frost();
             }
             BarEv::Timer(TIMER_SOLID) => self.step_solid(),
+            BarEv::Timer(TIMER_RENDER) => unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_RENDER);
+            },
             BarEv::Timer(_) => {}
             BarEv::Display => unsafe {
                 // let Windows settle (several messages arrive per change), then refit once
@@ -851,7 +856,15 @@ impl MenuBar {
         if want != self.open {
             self.open = want;
             self.dirty = true;
-            self.render();
+            if e.is_some() {
+                self.render();
+            } else {
+                // Closing a flyout comes straight from its click handler. The full-width repaint took
+                // ~6 ms before the next input was dispatched; let the next message-loop turn do it.
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_RENDER, 1, None);
+                }
+            }
         }
     }
 

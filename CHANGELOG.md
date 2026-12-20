@@ -6,6 +6,9 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+### Fixed
+- Clicking a tray icon no longer stutters the cursor. Closing the tray flyout broadcast the taskbar-created message to 189 windows and repainted the menu bar before the click finished (~20 ms in the click handler), and a full screenshot was grabbed 300 ms after every foreground change and again every 6 s (40-100 ms each). The broadcast and repaint now happen after the click, and windows are only captured while a minimize button is held or right before the dock minimizes them.
+
 ## [0.8.6] - 2026-12-19
 
 ### Fixed

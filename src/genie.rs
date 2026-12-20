@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tiny_skia::{IntSize, Pixmap};
@@ -27,17 +27,13 @@ use crate::{push, shell, Ev};
 pub(crate) const ROWS: usize = 128;
 const MAX_SNAPS: usize = 8; // windows still on screen
 const MAX_MINIMIZED: usize = 6; // in memory (and SNAP_BYTES_MINIMIZED); older ones are read back from disk
-const TIMER_CAPTURE: usize = 1;
-const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
-const WM_CAPTURED: u32 = WM_APP + 5;
 const WM_HOOK_DOWN: u32 = WM_APP + 6;
 const WM_HOOK_UP: u32 = WM_APP + 7;
 const HTMINBUTTON: isize = 8;
 
 pub enum GenieEv {
     Timer(usize),
-    Captured,
     Down(i32, i32),
     Up,
     Display,
@@ -777,7 +773,6 @@ unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => push(Ev::Genie(GenieEv::Timer(w.0))),
-        WM_CAPTURED => push(Ev::Genie(GenieEv::Captured)),
         WM_HOOK_DOWN => push(Ev::Genie(GenieEv::Down(w.0 as u32 as i32, l.0 as i32))),
         WM_HOOK_UP => push(Ev::Genie(GenieEv::Up)),
         WM_DISPLAYCHANGE => push(Ev::Genie(GenieEv::Display)),
@@ -847,8 +842,6 @@ struct Stats {
 pub struct Genie {
     hwnd: HWND,
     snaps: HashMap<isize, Snap>,
-    capture: Option<(isize, R, Arc<Mutex<Option<Pixmap>>>)>,
-    pending: Vec<(Instant, isize)>,
     anim: Option<Anim>,
     armed: Option<(isize, Arc<Pixmap>, R)>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
@@ -873,7 +866,7 @@ impl Genie {
         let hwnd = create_overlay();
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
-            hwnd, snaps: HashMap::new(), capture: None, pending: Vec::new(), anim: None, armed: None, surface: None,
+            hwnd, snaps: HashMap::new(), anim: None, armed: None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, original_min_animate: None, paused: false, stores: 0,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(),
         }
@@ -885,9 +878,6 @@ impl Genie {
         set_min_animate(false);
         self.clean_persisted();
         start_mouse_hook();
-        unsafe {
-            SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
-        }
     }
 
     pub fn stop(&mut self) {
@@ -912,7 +902,6 @@ impl Genie {
         self.paused = on;
         unsafe {
             if on {
-                let _ = KillTimer(self.hwnd, TIMER_CAPTURE);
                 stop_mouse_hook();
                 self.disarm();
                 self.snaps.retain(|&k, _| IsIconic(hwnd_of(k)).as_bool());
@@ -922,17 +911,17 @@ impl Genie {
                 self.gpu_tried = false;
             } else {
                 start_mouse_hook();
-                SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
             }
         }
     }
 
     // -------------------------------------------------------------- snapshots
 
-    /// Off the UI thread unless `sync` (the dock or a minimize button is about to minimize it).
-    fn capture(&mut self, h: HWND, sync: bool) {
+    /// Grab the window right before it minimizes. Only the dock's own minimize and its minimize button
+    /// do this; the old background snapshots made the cursor stutter.
+    fn capture(&mut self, h: HWND) {
         unsafe {
-            if self.paused || h.0.is_null() || self.anim.is_some() || (self.capture.is_some() && !sync) || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            if self.paused || h.0.is_null() || self.anim.is_some() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
                 return;
             }
         }
@@ -941,38 +930,8 @@ impl Genie {
         }
         let Some(r) = window_rect(h) else { return };
         let rect = R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 };
-        if sync {
-            if let Some(img) = grab(r, SNAP_W) {
-                self.store(h.0 as isize, img, rect);
-            }
-            return;
-        }
-        let slot = Arc::new(Mutex::new(None));
-        let out = slot.clone();
-        let ov = self.hwnd.0 as isize;
-        let rr = (r.left, r.top, r.right, r.bottom);
-        if std::thread::Builder::new()
-            .name("snapshot".into())
-            .spawn(move || {
-                let img = grab(RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, SNAP_W);
-                if let Ok(mut g) = out.lock() {
-                    *g = img;
-                }
-                unsafe {
-                    let _ = PostMessageW(hwnd_of(ov), WM_CAPTURED, WPARAM(0), LPARAM(0));
-                }
-            })
-            .is_ok()
-        {
-            self.capture = Some((h.0 as isize, rect, slot));
-        }
-    }
-
-    fn captured(&mut self) {
-        let Some((h, rect, slot)) = self.capture.take() else { return };
-        let img = slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(img) = img {
-            self.store(h, img, rect);
+        if let Some(img) = grab(r, SNAP_W) {
+            self.store(h.0 as isize, img, rect);
         }
     }
 
@@ -1259,9 +1218,9 @@ impl Genie {
                 return;
             }
             PREPARING.store(1, Ordering::Relaxed);
-            // The foreground snapshot is taken 300 ms after a window comes to the front and refreshed
-            // every 6 s. Reuse it when the window has not moved: the fresh grab costs 40-100 ms, and a
-            // click that is over before it finishes lets the window minimize for a frame first.
+            // Reuse a snapshot when the window has not moved: the fresh grab costs 40-100 ms, and a
+            // click that is over before it finishes lets the window minimize for a frame first. There
+            // are no background snapshots: they made the cursor stutter after every foreground change.
             let key = h.0 as isize;
             let reusable = self.snaps.get(&key).is_some_and(|s| {
                 s.at.elapsed() < Duration::from_secs(6)
@@ -1271,7 +1230,7 @@ impl Genie {
                     })
             });
             if !reusable {
-                self.capture(h, true);
+                self.capture(h);
             }
             let Some(s) = self.snaps.get(&key) else {
                 PREPARING.store(0, Ordering::Relaxed);
@@ -1478,7 +1437,7 @@ impl Genie {
     /// Every open window of the app gets its own genie: the front one from the screen, the others (covered,
     /// at least in part) read from DWM with PrintWindow. A window that cannot be read just minimizes.
     pub fn minimize_from_dock(&mut self, h: HWND, wins: Vec<HWND>, icon: R, pour: Pour) {
-        self.capture(h, true);
+        self.capture(h);
         let open: Vec<HWND> = wins.iter().copied().filter(|&w| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }).collect();
         let others: Vec<isize> = open.iter().filter(|&&w| w != h).map(|w| w.0 as isize).collect();
         let mut got: HashMap<isize, (Arc<Pixmap>, R)> = HashMap::new();
@@ -1570,34 +1529,8 @@ impl Genie {
         }
     }
 
-    pub fn on_foreground_or_moved(&mut self, h: HWND) {
-        // let the window finish painting after it comes to front or stops moving
-        self.pending.retain(|p| p.1 != h.0 as isize);
-        self.pending.push((Instant::now() + Duration::from_millis(300), h.0 as isize));
-        unsafe {
-            SetTimer(self.hwnd, TIMER_PENDING, 100, None);
-        }
-    }
-
     pub fn handle(&mut self, e: GenieEv) {
         match e {
-            GenieEv::Timer(TIMER_CAPTURE) => self.capture(unsafe { GetForegroundWindow() }, false),
-            GenieEv::Timer(TIMER_PENDING) => {
-                let now = Instant::now();
-                let fg = unsafe { GetForegroundWindow() }.0 as isize;
-                let due: Vec<isize> = self.pending.iter().filter(|p| p.0 <= now).map(|p| p.1).collect();
-                self.pending.retain(|p| p.0 > now);
-                for h in due {
-                    if h == fg {
-                        self.capture(hwnd_of(h), false);
-                    }
-                }
-                if self.pending.is_empty() {
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_PENDING);
-                    }
-                }
-            }
             GenieEv::Timer(TIMER_DISARM) => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_DISARM);
@@ -1608,7 +1541,6 @@ impl Genie {
                 }
             }
             GenieEv::Timer(_) => {}
-            GenieEv::Captured => self.captured(),
             GenieEv::Down(x, y) => self.maybe_arm(x, y),
             GenieEv::Up => unsafe {
                 SetTimer(self.hwnd, TIMER_DISARM, 220, None);

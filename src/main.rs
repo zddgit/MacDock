@@ -74,7 +74,6 @@ pub enum Ev {
     Fly(isize, flyout::FlyEv),
     Foreground(isize),
     MinimizeStart(isize),
-    MoveSizeEnd(isize),
     Settings(fly_settings::Change),
     /// Alt+Space
     Spotlight,
@@ -93,7 +92,6 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Fly(..) => 4,
         Ev::Foreground(_) => 5,
         Ev::MinimizeStart(_) => 6,
-        Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
         Ev::Spotlight => 9,
     }
@@ -114,7 +112,6 @@ pub fn ensure_no_activate(h: HWND) {
 }
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 3;
-const EVENT_SYSTEM_MOVESIZEEND: u32 = 0xB;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x16;
 const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 
@@ -125,7 +122,6 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
     match ev {
         EVENT_SYSTEM_FOREGROUND => push(Ev::Foreground(h.0 as isize)),
         EVENT_SYSTEM_MINIMIZESTART => push(Ev::MinimizeStart(h.0 as isize)),
-        EVENT_SYSTEM_MOVESIZEEND => push(Ev::MoveSizeEnd(h.0 as isize)),
         _ => {}
     }
 }
@@ -578,14 +574,6 @@ impl App {
                 if let Some(b) = self.bar.as_mut() {
                     b.on_foreground(HWND(h as *mut _));
                 }
-                if let Some(g) = self.genie.as_mut() {
-                    g.on_foreground_or_moved(HWND(h as *mut _));
-                }
-            }
-            Ev::MoveSizeEnd(h) => {
-                if let Some(g) = self.genie.as_mut() {
-                    g.on_foreground_or_moved(HWND(h as *mut _));
-                }
             }
             Ev::MinimizeStart(h) => {
                 if self.genie.is_some() {
@@ -1001,7 +989,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if let Some(g) = app.genie.as_mut() {
         g.start();
     }
-    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART]
+    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART]
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
         .collect();

@@ -148,7 +148,9 @@ pub fn stop() {
         unsafe {
             let _ = DestroyWindow(h.hwnd);
         }
-        broadcast(); // everything goes back to Explorer
+        // Everything goes back to Explorer. Telling every top-level window takes ~13 ms; doing it on the
+        // click that closed the flyout made the cursor wait for all 189 windows first.
+        std::thread::spawn(broadcast);
     }
 }
 
