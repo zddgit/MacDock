@@ -1337,10 +1337,6 @@ impl Dock {
             (None, Some(e)) => e.clone(),
             _ => String::new(),
         };
-        // Pick up a worker-resolved identity (real name + icon) before consulting the cache.
-        if let Some((n, ic)) = run_ident_take(&key) {
-            self.icons.insert(key.clone(), (n, ic.map(Rc::new)));
-        }
         let (name, icon) = match self.icons.get(&key).cloned() {
             Some(v) => v,
             None => {
@@ -1364,6 +1360,9 @@ impl Dock {
         let wins = self.shell.app_windows();
         let old_order: Vec<String> = self.items.iter().map(|i| i.key.clone()).collect();
         let mut old: HashMap<String, Item> = self.items.drain(..).map(|i| (i.key.clone(), i)).collect();
+        // Worker-resolved running-app identities arrive after the placeholder item was created.
+        // running_item is only called for a new key, so pull them into the old items here too.
+        apply_run_idents(&mut old, &mut self.icons);
 
         let mut next: Vec<Item> = Vec::new();
         for spec in self.cfg.pinned.clone() {
@@ -3271,12 +3270,21 @@ struct ShellTiles {
 }
 
 /// Real name + icon for a running app, resolved on a worker (see kick_run_resolve). Keyed by the
-/// dock item key; running_item takes an entry once and caches it in Dock::icons.
+/// dock item key; refresh applies each entry once and caches it in Dock::icons.
 static RUN_IDENT: LazyLock<Mutex<HashMap<String, (String, Option<Pixmap>)>>> = LazyLock::new(Default::default);
 static RUN_BUSY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-fn run_ident_take(key: &str) -> Option<(String, Option<Pixmap>)> {
-    RUN_IDENT.lock().unwrap_or_else(|e| e.into_inner()).remove(key)
+/// Swap a worker's real name + icon into a running-app placeholder that is already on the dock.
+fn apply_run_idents(old: &mut HashMap<String, Item>, icons: &mut HashMap<String, (String, Option<Rc<Pixmap>>)>) {
+    let pending = std::mem::take(&mut *RUN_IDENT.lock().unwrap_or_else(|e| e.into_inner()));
+    for (key, (name, icon)) in pending {
+        let icon = icon.map(Rc::new);
+        if let Some(it) = old.get_mut(&key) {
+            it.name = name.clone();
+            it.icon = icon.clone();
+        }
+        icons.insert(key, (name, icon));
+    }
 }
 
 /// Cheap, shell-free name for the instant a running app first appears: the exe file stem
@@ -3322,7 +3330,7 @@ fn resolve_run_icon(spec: &str, exe: Option<&str>, px: u32, tiles: bool, over: O
 }
 
 /// Resolve a running app's real name + icon off the UI thread and post WM_DOCK_REFRESH. One worker
-/// per key at a time; the result lands in RUN_IDENT for running_item to pick up on the next refresh.
+/// per key at a time; the result lands in RUN_IDENT for the next refresh to pick up.
 fn kick_run_resolve(key: String, spec: String, exe: Option<String>, aumid: Option<String>, title: String, px: u32, tiles: bool, over: Option<String>, hwnd: isize) {
     {
         let mut busy = RUN_BUSY.lock().unwrap_or_else(|e| e.into_inner());
@@ -3677,5 +3685,29 @@ mod apps_icon_tests {
         let t = crate::tile::make(&super::apps_icon().unwrap(), 128).unwrap();
         let path = format!(r"{}\target\apps_icon.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, t.width(), t.height(), t.data()));
+    }
+}
+
+#[cfg(test)]
+mod run_ident_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_worker_identity_reaches_the_running_item_it_was_for() {
+        let key = "run:macdock-late-ident-test".to_string();
+        let mut old = HashMap::from([(key.clone(), Item::new(key.clone(), "Placeholder".into(), None, 0.0))]);
+        let mut icons = HashMap::new();
+        let mut pending = RUN_IDENT.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(key.clone(), ("Resolved name".into(), Some(Pixmap::new(2, 2).unwrap())));
+        drop(pending);
+
+        apply_run_idents(&mut old, &mut icons);
+
+        let it = old.get(&key).unwrap();
+        assert_eq!(it.name, "Resolved name");
+        assert!(it.icon.is_some());
+        assert_eq!(icons[&key].0, "Resolved name");
+        assert!(icons[&key].1.is_some());
+        assert!(RUN_IDENT.lock().unwrap().get(&key).is_none());
     }
 }

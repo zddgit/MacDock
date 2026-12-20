@@ -6,6 +6,11 @@ Each release on GitHub uses its section from this file as its notes.
 
 ## [Unreleased]
 
+## [0.8.9] - 2026-12-20
+
+### Fixed
+- Running apps whose name and icon are resolved on the background worker now receive the result on the next refresh. The worker result used to be consumed only while a running item was first created, so the placeholder kept no icon and left a blank tile in the dock.
+
 ## [0.8.8] - 2026-12-20
 
 ### Changed
@@ -527,7 +532,8 @@ First public release: a macOS-style dock (magnification, genie minimize and rest
 attention bounce, recent apps and a Downloads stack) and menu bar (battery, Wi-Fi, Control Center, tray icons and
 AI usage flyouts) for Windows 11, written in Rust.
 
-[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.8...HEAD
+[Unreleased]: https://github.com/zddgit/MacDock/compare/v0.8.9...HEAD
+[0.8.9]: https://github.com/zddgit/MacDock/compare/v0.8.8...v0.8.9
 [0.8.8]: https://github.com/zddgit/MacDock/compare/v0.8.7...v0.8.8
 [0.8.7]: https://github.com/zddgit/MacDock/compare/v0.8.6...v0.8.7
 [0.8.6]: https://github.com/zddgit/MacDock/compare/v0.8.5...v0.8.6
