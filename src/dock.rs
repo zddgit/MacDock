@@ -1864,6 +1864,9 @@ impl Dock {
             return Some(Act::OpenLaunchpad);
         }
         if !self.items[i].running() {
+            if self.items[i].exe.as_deref().is_some_and(shell::show_hidden_window) {
+                return None;
+            }
             self.launch_item(i);
             return None;
         }

@@ -7,7 +7,7 @@ use std::mem::size_of;
 
 use tiny_skia::{IntSize, Pixmap};
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, SIZE};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP, HBITMAP};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand, PKEY_Link_TargetParsingPath};
@@ -443,6 +443,145 @@ impl Shell {
         self.idents.insert(key, (first, now, aumid.clone(), relaunch.clone()));
         (aumid, relaunch)
     }
+}
+
+/// Electron tray apps hide their main window instead of destroying it. Showing that HWND from outside, or firing
+/// their tray "click" handler, still leaves the renderer frozen (SodaMusic became a still picture); only their
+/// own "open" menu command fully restores it. NotifyIconHost, class `Electron_NotifyIconHostWindow`, takes
+/// `WM_APP + 1`; `WM_RBUTTONDOWN` in LPARAM pops the context menu, whose first item is "open". Electron's menu is
+/// a Chromium view rather than an HMENU, so pick that item with posted Down + Enter. The host's first icon id is
+/// 3 (kBaseIconId 2 + the first id 1).
+fn electron_tray_menu(pid: u32, target: HWND) -> bool {
+    struct Find {
+        pid: u32,
+        host: Option<HWND>,
+    }
+    unsafe extern "system" fn find(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            let f = &mut *(l.0 as *mut Find);
+            if f.host.is_none() {
+                let mut p = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut p));
+                if p == f.pid {
+                    let mut cls = [0u16; 64];
+                    let n = GetClassNameW(h, &mut cls) as usize;
+                    if eq_ic(&String::from_utf16_lossy(&cls[..n]), "Electron_NotifyIconHostWindow") {
+                        f.host = Some(h);
+                    }
+                }
+            }
+        }
+        true.into()
+    }
+    let mut ctx = Find { pid, host: None };
+    unsafe {
+        let _ = EnumWindows(Some(find), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    let Some(host) = ctx.host else { return false };
+    if unsafe { PostMessageW(host, WM_APP + 1, WPARAM(3), LPARAM(WM_RBUTTONDOWN as isize)) }.is_err() {
+        return false;
+    }
+    let mut menu = None;
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_invalid() && fg != target && window_pid(fg) == pid {
+            menu = Some(fg);
+            break;
+        }
+    }
+    let Some(menu) = menu else { return false };
+    unsafe {
+        let _ = PostMessageW(menu, WM_KEYDOWN, WPARAM(0x28), LPARAM(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    unsafe {
+        let _ = PostMessageW(menu, WM_KEYUP, WPARAM(0x28), LPARAM(0xC000_0001));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    unsafe {
+        let _ = PostMessageW(menu, WM_KEYDOWN, WPARAM(0x0D), LPARAM(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    unsafe {
+        let _ = PostMessageW(menu, WM_KEYUP, WPARAM(0x0D), LPARAM(0xC000_0001));
+    }
+    for _ in 0..150 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if unsafe { IsWindowVisible(target) }.as_bool() {
+            return true;
+        }
+    }
+    false
+}
+
+/// A window the user closed with X while its app kept running (SodaMusic and other tray apps hide their main
+/// window instead of destroying it). `app_windows` only sees visible windows, so the dock thinks the app is not
+/// running and calls `launch`; a single-instance app only forwards that start to its own hidden window and shows
+/// nothing. Find the hidden main window and show it instead — through Electron's tray menu when possible.
+pub fn show_hidden_window(exe: &str) -> bool {
+    let want = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    struct Best {
+        h: HWND,
+        area: i64,
+    }
+    struct Pick {
+        want: String,
+        best: Option<Best>,
+    }
+    unsafe extern "system" fn pick(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
+        unsafe {
+            if IsWindowVisible(h).as_bool() {
+                return true.into();
+            }
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 != 0 {
+                return true.into();
+            }
+            if GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false) {
+                return true.into();
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 {
+                return true.into();
+            }
+            let mut title = [0u16; 512];
+            if GetWindowTextW(h, &mut title) <= 0 {
+                return true.into();
+            }
+            let pid = window_pid(h);
+            let ctx = &mut *(l.0 as *mut Pick);
+            if pid == 0 || pid == GetCurrentProcessId() || !exe_name(pid).is_some_and(|n| eq_ic(&n, &ctx.want)) {
+                return true.into();
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() {
+                return true.into();
+            }
+            let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+            if area <= 0 {
+                return true.into();
+            }
+            if ctx.best.as_ref().map_or(true, |b| area > b.area) {
+                ctx.best = Some(Best { h, area });
+            }
+        }
+        true.into()
+    }
+    let mut pick_ctx = Pick { want: want.to_string(), best: None };
+    unsafe {
+        let _ = EnumWindows(Some(pick), LPARAM(&mut pick_ctx as *mut _ as isize));
+    }
+    let Some(Best { h, .. }) = pick_ctx.best else { return false };
+    if electron_tray_menu(window_pid(h), h) {
+        activate_restored(h);
+        return true;
+    }
+    unsafe {
+        let _ = if IsIconic(h).as_bool() { ShowWindowAsync(h, SW_RESTORE) } else { ShowWindowAsync(h, SW_SHOW) };
+    }
+    activate_restored(h);
+    true
 }
 
 pub fn friendly_name(exe: Option<&str>, aumid: Option<&str>, fallback: &str) -> String {

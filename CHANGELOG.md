@@ -9,6 +9,7 @@ Each release on GitHub uses its section from this file as its notes.
 ### Fixed
 - Windows: apps that draw their own title bar now get the genie minimize animation too. Their minimize button answers WM_NCHITTEST as client area, so the check for the system minimize button never took a snapshot; MacDock now treats a click in the top-right caption corner as a possible minimize and keeps that snapshot for the event.
 - Windows: custom title bar apps no longer flash their bare minimize frame before the genie. The prepared snapshot is now shown as soon as the window turns iconic instead of waiting for the asynchronous minimize event.
+- Windows: clicking a dock icon for an app that hid its main window in the notification area (for example SodaMusic still playing after its close button was clicked) now opens that hidden window again. The dock had treated the app as not running and launched it a second time, which a single-instance app ignores; showing the window directly left an Electron renderer frozen, so those apps are now restored through their tray menu's open command.
 
 ## [0.8.9] - 2026-12-20
 
