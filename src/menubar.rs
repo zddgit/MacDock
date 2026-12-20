@@ -3,7 +3,8 @@
 //! Center) and the clock. One layered window across the top of the primary screen with an acrylic accent
 //! behind it, reserved as an AppBar so maximized windows stop under it. Drawn only when something changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
@@ -33,6 +34,10 @@ const SIDE: f64 = 10.0; // from the screen edges
 const CB_APPBAR: u32 = WM_APP + 21;
 /// an update worker finished (update::take_install has its result)
 const WM_UPDATE_DONE: u32 = WM_APP + 22;
+/// a background worker resolved the foreground app's real name (BAR_NAME_DONE has it)
+const WM_BAR_NAME: u32 = WM_APP + 23;
+static BAR_NAME_DONE: LazyLock<Mutex<HashMap<u32, (String, bool)>>> = LazyLock::new(Default::default);
+static BAR_NAME_BUSY: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Default::default);
 const TIMER_TICK: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 /// a new wallpaper has faded in: read the desktop again
@@ -51,6 +56,8 @@ const VK_F11: u8 = 0x7A;
 
 pub enum BarEv {
     UpdateDone,
+    /// pid whose real app name a worker just resolved
+    NameReady(u32),
     Move(i32),
     Leave,
     Up(i32),
@@ -383,6 +390,63 @@ pub fn heal_login() {
     }
 }
 
+/// A cheap, shell-free app name for the instant the foreground changes: the exe's own file stem
+/// (capitalized), or the window title for the shared UWP host. The real name arrives from a worker.
+fn quick_app_name(h: HWND, exe: Option<&str>) -> String {
+    if let Some(e) = exe {
+        let low = e.to_lowercase();
+        if low.ends_with("\\explorer.exe") {
+            return "File Explorer".into();
+        }
+        if !low.ends_with("applicationframehost.exe") {
+            if let Some(stem) = std::path::Path::new(e).file_stem().map(|s| s.to_string_lossy().into_owned()) {
+                if !stem.is_empty() {
+                    return capitalize_first(stem);
+                }
+            }
+        }
+    }
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { "File Explorer".into() }
+}
+
+fn capitalize_first(name: String) -> String {
+    let mut c = name.chars();
+    match c.next() {
+        Some(f) if f.is_lowercase() => f.to_uppercase().chain(c).collect(),
+        _ => name,
+    }
+}
+
+/// Resolve the real app name off the UI thread (the AppsFolder bind is slow) and post WM_BAR_NAME.
+/// One worker per pid at a time; the result lands in BAR_NAME_DONE for `name_ready` to pick up.
+fn resolve_bar_name(pid: u32, exe: Option<String>, aumid: Option<String>, hwnd: isize) {
+    {
+        let mut busy = BAR_NAME_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&pid) {
+            return;
+        }
+        busy.insert(pid);
+    }
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let is = |suffix: &str| exe.as_deref().is_some_and(|e| e.to_lowercase().ends_with(suffix));
+        let name = if is("\\explorer.exe") {
+            "File Explorer".to_string()
+        } else {
+            shell::friendly_name(exe.as_deref(), aumid.as_deref(), "File Explorer")
+        };
+        let name = capitalize_first(name);
+        let cacheable = !is("applicationframehost.exe");
+        BAR_NAME_DONE.lock().unwrap_or_else(|e| e.into_inner()).insert(pid, (name, cacheable));
+        BAR_NAME_BUSY.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), WM_BAR_NAME, WPARAM(pid as usize), LPARAM(0));
+        }
+    });
+}
+
 // ------------------------------------------------------------------ window
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -402,6 +466,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         CB_APPBAR => push(Ev::Bar(BarEv::AppBar(w.0, l.0))),
         WM_UPDATE_DONE => push(Ev::Bar(BarEv::UpdateDone)),
+        WM_BAR_NAME => push(Ev::Bar(BarEv::NameReady(w.0 as u32))),
         _ => {}
     }
     DefWindowProcW(h, msg, w, l)
@@ -614,20 +679,13 @@ impl MenuBar {
             None => {
                 let (exe, aumid) = self.shell.process_info(pid);
                 let aumid = shell::window_aumid(h).or(aumid);
-                let is = |suffix: &str| exe.as_deref().is_some_and(|e| e.to_lowercase().ends_with(suffix));
-                let name = if is("\\explorer.exe") {
-                    "File Explorer".to_string()
-                } else {
-                    shell::friendly_name(exe.as_deref(), aumid.as_deref(), "File Explorer")
-                };
-                // a bare exe name ("notepad") reads better capitalized, like a real app name
-                let mut c = name.chars();
-                let name = match c.next() {
-                    Some(f) if f.is_lowercase() => f.to_uppercase().chain(c).collect(),
-                    _ => name,
-                };
+                let is_host = exe.as_deref().is_some_and(|e| e.to_lowercase().ends_with("applicationframehost.exe"));
+                // friendly_name's AppsFolder bind stalls the UI thread for tens of ms (hang.log).
+                // Show a cheap name now; a worker resolves the real one and posts it back.
+                let name = quick_app_name(h, exe.as_deref());
+                resolve_bar_name(pid, exe.clone(), aumid.clone(), self.hwnd.0 as isize);
                 // ApplicationFrameHost hosts many UWP apps under one pid: don't cache those
-                if !is("applicationframehost.exe") {
+                if !is_host {
                     self.names.insert(pid, name.clone());
                 }
                 name
@@ -637,6 +695,22 @@ impl MenuBar {
             self.app_name = name;
             self.dirty = true;
             self.render();
+        }
+    }
+
+    /// A worker finished the real name for `pid`: cache it (unless it is the shared UWP host) and,
+    /// if that app is still the foreground one, swap the provisional name for the real one.
+    fn name_ready(&mut self, pid: u32) {
+        let got = BAR_NAME_DONE.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+        if let Some((name, cacheable)) = got {
+            if cacheable {
+                self.names.insert(pid, name.clone());
+            }
+            if shell::window_pid(self.target) == pid && name != self.app_name {
+                self.app_name = name;
+                self.dirty = true;
+                self.render();
+            }
         }
     }
 
@@ -756,6 +830,7 @@ impl MenuBar {
             BarEv::AppBar(2 /* ABN_FULLSCREENAPP */, _) => return Some(BarAct::Fullscreen),
             BarEv::AppBar(..) => {}
             BarEv::UpdateDone => return self.update_done(),
+            BarEv::NameReady(pid) => self.name_ready(pid),
             BarEv::Wallpaper => {
                 crate::gfx::forget_desktop();
                 crate::flyout::forget_backdrop();

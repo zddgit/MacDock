@@ -2,9 +2,9 @@
 //! running dots, unread badges, hover label, Trash, drag to reorder or remove, context menus, auto-hide and
 //! an AppBar so maximized windows stop above it. One layered window that tiny-skia paints straight into.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{
@@ -1337,12 +1337,21 @@ impl Dock {
             (None, Some(e)) => e.clone(),
             _ => String::new(),
         };
-        let (name, icon) = self.icons.get(&key).cloned().unwrap_or_else(|| {
-            let name = shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title);
-            let icon = self.app_icon(&key, &src, w.exe.as_deref());
-            (name, icon)
-        });
-        self.icons.insert(key.clone(), (name.clone(), icon.clone()));
+        // Pick up a worker-resolved identity (real name + icon) before consulting the cache.
+        if let Some((n, ic)) = run_ident_take(&key) {
+            self.icons.insert(key.clone(), (n, ic.map(Rc::new)));
+        }
+        let (name, icon) = match self.icons.get(&key).cloned() {
+            Some(v) => v,
+            None => {
+                // First sight of this app: the AppsFolder name bind and the icon extraction stall
+                // the UI thread (hang.log). Show a cheap placeholder now and let a worker resolve
+                // the real name + icon, then post a refresh to swap them in.
+                let over = self.cfg.icon_overrides.get(&key).and_then(|v| v.as_str()).map(String::from);
+                kick_run_resolve(key.clone(), src.clone(), w.exe.clone(), w.aumid.clone(), w.title.clone(), self.icon_px(), self.cfg.icon_tiles, over, self.hwnd.0 as isize);
+                (quick_run_name(w.exe.as_deref(), &w.title), None)
+            }
+        };
         let mut it = Item::new(key, name, icon, 0.0);
         it.aumid = w.aumid.clone();
         it.exe = w.exe.clone();
@@ -3259,6 +3268,79 @@ struct ShellTiles {
     downloads: Option<String>,
     downloads_icon: Option<Pixmap>,
     trash_icon: Option<Pixmap>,
+}
+
+/// Real name + icon for a running app, resolved on a worker (see kick_run_resolve). Keyed by the
+/// dock item key; running_item takes an entry once and caches it in Dock::icons.
+static RUN_IDENT: LazyLock<Mutex<HashMap<String, (String, Option<Pixmap>)>>> = LazyLock::new(Default::default);
+static RUN_BUSY: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+fn run_ident_take(key: &str) -> Option<(String, Option<Pixmap>)> {
+    RUN_IDENT.lock().unwrap_or_else(|e| e.into_inner()).remove(key)
+}
+
+/// Cheap, shell-free name for the instant a running app first appears: the exe file stem
+/// (capitalized), or the window title for the shared UWP host. The real name arrives from a worker.
+fn quick_run_name(exe: Option<&str>, title: &str) -> String {
+    if let Some(e) = exe {
+        if !e.to_lowercase().ends_with("applicationframehost.exe") {
+            if let Some(stem) = std::path::Path::new(e).file_stem().map(|s| s.to_string_lossy().into_owned()) {
+                if !stem.is_empty() {
+                    let mut c = stem.chars();
+                    return match c.next() {
+                        Some(f) if f.is_lowercase() => f.to_uppercase().chain(c).collect(),
+                        _ => stem,
+                    };
+                }
+            }
+        }
+    }
+    if !title.is_empty() { title.to_string() } else { "App".to_string() }
+}
+
+/// The running-app branch of app_icon_uncached, as a free function so a worker can call it.
+fn resolve_run_icon(spec: &str, exe: Option<&str>, px: u32, tiles: bool, over: Option<&str>) -> Option<Pixmap> {
+    if let Some(path) = over {
+        let lower = path.to_lowercase();
+        let raw = if lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".lnk") {
+            shell::icon(path, 256)
+        } else {
+            gfx::image_file(path, 256)
+        };
+        if let Some(t) = raw.and_then(|r| tile::fit(&r, px)) {
+            return Some(t);
+        }
+    }
+    let ask = if tiles { 256 } else { px };
+    let raw = shell::icon(spec, ask).or_else(|| exe.and_then(|e| shell::icon(e, ask)))?;
+    if tiles {
+        if let Some(t) = tile::make(&raw, px) {
+            return Some(t);
+        }
+    }
+    Some(raw)
+}
+
+/// Resolve a running app's real name + icon off the UI thread and post WM_DOCK_REFRESH. One worker
+/// per key at a time; the result lands in RUN_IDENT for running_item to pick up on the next refresh.
+fn kick_run_resolve(key: String, spec: String, exe: Option<String>, aumid: Option<String>, title: String, px: u32, tiles: bool, over: Option<String>, hwnd: isize) {
+    {
+        let mut busy = RUN_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.contains(&key) {
+            return;
+        }
+        busy.insert(key.clone());
+    }
+    std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let name = shell::friendly_name(exe.as_deref(), aumid.as_deref(), &title);
+        let icon = resolve_run_icon(&spec, exe.as_deref(), px, tiles, over.as_deref());
+        RUN_IDENT.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (name, icon));
+        RUN_BUSY.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), crate::picker::WM_DOCK_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    });
 }
 
 struct TileState {
