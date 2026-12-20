@@ -32,6 +32,18 @@ const WM_HOOK_DOWN: u32 = WM_APP + 6;
 const WM_HOOK_UP: u32 = WM_APP + 7;
 const HTMINBUTTON: isize = 8;
 
+/// The top-right caption-button corner of an app that draws its own title bar. Its minimize button
+/// answers HTCLIENT to WM_NCHITTEST, so it never reaches the HTMINBUTTON branch below.
+fn caption_corner(h: HWND, x: i32, y: i32) -> bool {
+    let Some(r) = window_rect(h) else { return false };
+    if x < r.left || x > r.right || y < r.top || y > r.bottom {
+        return false;
+    }
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) }.max(96) as i32;
+    // Three standard caption buttons are 46*scale wide each and the title bar is about 32*scale tall.
+    y - r.top <= (48 * dpi + 47) / 96 && r.right - x <= (210 * dpi + 47) / 96
+}
+
 pub enum GenieEv {
     Timer(usize),
     Down(i32, i32),
@@ -917,8 +929,8 @@ impl Genie {
 
     // -------------------------------------------------------------- snapshots
 
-    /// Grab the window right before it minimizes. Only the dock's own minimize and its minimize button
-    /// do this; the old background snapshots made the cursor stutter.
+    /// Grab the window right before it minimizes. The dock uses this for its own minimize, its
+    /// minimize button does it on mouse down, and the minimize event retries once if none was taken.
     fn capture(&mut self, h: HWND) {
         unsafe {
             if self.paused || h.0.is_null() || self.anim.is_some() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
@@ -1214,7 +1226,11 @@ impl Genie {
             }
             let lp = LPARAM((((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize);
             let mut hit = 0usize;
-            if SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 == 0 || hit as isize != HTMINBUTTON {
+            if SendMessageTimeoutW(h, WM_NCHITTEST, WPARAM(0), lp, SMTO_ABORTIFHUNG, 50, Some(&mut hit)).0 == 0 {
+                return;
+            }
+            let minimize = hit as isize == HTMINBUTTON;
+            if !minimize && !(hit as isize == HTCLIENT as isize && caption_corner(h, x, y)) {
                 return;
             }
             PREPARING.store(1, Ordering::Relaxed);
@@ -1231,6 +1247,13 @@ impl Genie {
             });
             if !reusable {
                 self.capture(h);
+            }
+            if !minimize {
+                // A custom title bar draws its own minimize button. It is in the client area, so the
+                // button gives no WM_NCHITTEST signal; keep the frame for the minimize event that
+                // this click is about to cause instead of arming and showing it on release.
+                PREPARING.store(0, Ordering::Relaxed);
+                return;
             }
             let Some(s) = self.snaps.get(&key) else {
                 PREPARING.store(0, Ordering::Relaxed);
@@ -1413,6 +1436,12 @@ impl Genie {
         };
         if self.anim.as_ref().is_some_and(|a| a.items.iter().any(|it| it.h == key)) {
             return; // the dock minimized it as part of a set that is already flying (and saved)
+        }
+        if !self.snaps.contains_key(&key) {
+            // Some minimize paths (a keyboard shortcut, or a title bar we failed to recognise) do
+            // not go through the arming above. Capture here when the window is still capturable;
+            // once it is iconic this returns and the window minimizes without an animation.
+            self.capture(h);
         }
         let Some(s) = self.snaps.get_mut(&key) else {
             log(&format!("minimize without snapshot: {}", describe(h)));
